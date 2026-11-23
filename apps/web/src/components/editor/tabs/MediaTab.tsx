@@ -10,6 +10,7 @@ import { useEditorStore } from '../../../stores/editor.store';
 import { MediaAssetDto, MediaType } from '@ai-video-studio/shared-types';
 import { AddClipCommand, formatTimecode } from '@ai-video-studio/timeline-engine';
 import { uuidv4 } from '../../../lib/uuid';
+import { resolveMediaUrl } from '../../../lib/media';
 
 export function MediaTab() {
   const { workspace } = useAuthStore();
@@ -94,7 +95,7 @@ export function MediaTab() {
       sourceStart: 0,
       sourceDuration: duration,
       mediaId: asset.id,
-      mediaUrl: asset.url,
+      mediaUrl: resolveMediaUrl(asset.url),
       transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, zIndex: 0 },
       audio: { volume: 1, muted: false, speed: 1, fadeInDuration: 0, fadeOutDuration: 0, pan: 0 },
       effects: [],
@@ -180,7 +181,7 @@ export function MediaTab() {
               {/* Asset Icon / Thumbnail */}
               <div className="w-12 h-10 rounded bg-gray-950 flex items-center justify-center overflow-hidden shrink-0 mr-2.5 border border-gray-800">
                 {asset.thumbnailUrl ? (
-                  <img src={asset.thumbnailUrl} alt={asset.name} className="w-full h-full object-cover" />
+                  <img src={resolveMediaUrl(asset.thumbnailUrl)} alt={asset.name} className="w-full h-full object-cover" />
                 ) : isVideo ? (
                   <Film className="w-5 h-5 text-blue-400" />
                 ) : isAudio ? (

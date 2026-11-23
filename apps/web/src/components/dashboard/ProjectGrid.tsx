@@ -6,6 +6,7 @@ import { Play, MoreVertical, Copy, Trash2, Edit3, Film, Clock } from 'lucide-rea
 import { Button } from '../ui/button';
 import { Badge } from '../ui/badge';
 import { formatTimecode } from '@ai-video-studio/timeline-engine';
+import { resolveMediaUrl } from '../../lib/media';
 
 export interface ProjectCardItem {
   id: string;
@@ -49,7 +50,7 @@ export function ProjectGrid({ projects, onDuplicate, onDelete, onRename }: Proje
             >
               {project.thumbnailUrl ? (
                 <img
-                  src={project.thumbnailUrl}
+                  src={resolveMediaUrl(project.thumbnailUrl)}
                   alt={project.name}
                   className="w-full h-full object-cover"
                 />

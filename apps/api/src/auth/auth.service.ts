@@ -1,7 +1,7 @@
 import { Injectable, UnauthorizedException, BadRequestException, ConflictException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import * as bcrypt from 'bcrypt';
+import * as bcrypt from 'bcryptjs';
 import { DatabaseService } from '../database/database.service';
 import { users, workspaces, workspaceMembers, creditTransactions } from '../database/schema';
 import { RegisterDto, LoginDto, UserRole, WorkspaceRole, AuthSession } from '@ai-video-studio/shared-types';

@@ -10,12 +10,195 @@ import {
   VolumeX,
   Maximize2,
   Minimize2,
-  Sparkles,
+  AlertTriangle,
 } from 'lucide-react';
 import { Button } from '../ui/button';
 import { useEditorStore } from '../../stores/editor.store';
-import { formatTimecode, quantizeToFrames } from '@ai-video-studio/timeline-engine';
+import { formatTimecode } from '@ai-video-studio/timeline-engine';
 import { Clip } from '@ai-video-studio/video-schema';
+import { resolveMediaUrl } from '../../lib/media';
+
+interface VideoClipItemProps {
+  clip: Clip;
+  timelineCurrentTime: number;
+  isPlaying: boolean;
+  isMuted: boolean;
+  clipStyle: React.CSSProperties;
+}
+
+function VideoClipItem({
+  clip,
+  timelineCurrentTime,
+  isPlaying,
+  isMuted,
+  clipStyle,
+}: VideoClipItemProps) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [hasError, setHasError] = useState(false);
+  const [isReady, setIsReady] = useState(false);
+  const mediaUrl = resolveMediaUrl(clip.mediaUrl);
+  const speed = clip.audio?.speed || 1;
+  const sourceStart = clip.sourceStart || 0;
+  const targetTime = Math.max(0, (timelineCurrentTime - clip.start) * speed + sourceStart);
+
+  // Sync seek position
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    if (!isPlaying) {
+      // When paused, seek immediately to targetTime so scrubbing or playhead jumps show frame
+      if (Math.abs(video.currentTime - targetTime) > 0.04) {
+        video.currentTime = targetTime;
+      }
+    } else {
+      // When playing, allow video to play natively without jitter; only correct significant drift (> 0.35s)
+      if (Math.abs(video.currentTime - targetTime) > 0.35) {
+        video.currentTime = targetTime;
+      }
+    }
+  }, [targetTime, isPlaying, isReady]);
+
+  // Sync play/pause state
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    video.playbackRate = speed;
+    video.volume =
+      isMuted || clip.audio?.muted ? 0 : Math.min(1, Math.max(0, clip.audio?.volume ?? 1));
+
+    if (isPlaying) {
+      if (Math.abs(video.currentTime - targetTime) > 0.15) {
+        video.currentTime = targetTime;
+      }
+      const playPromise = video.play();
+      if (playPromise !== undefined) {
+        playPromise.catch((err) => {
+          console.warn('Video playback notice:', err);
+        });
+      }
+    } else {
+      video.pause();
+    }
+  }, [isPlaying, speed, isMuted, clip.audio?.muted, clip.audio?.volume]);
+
+  if (hasError) {
+    return (
+      <div
+        className="absolute inset-0 flex flex-col items-center justify-center bg-gray-900/90 text-red-400 p-4 text-center pointer-events-none"
+        style={clipStyle}
+      >
+        <AlertTriangle className="w-8 h-8 mb-2" />
+        <span className="text-xs font-semibold">Video format or source unavailable</span>
+        <span className="text-[10px] text-gray-400 mt-1 truncate max-w-xs">{clip.name}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="absolute inset-0 flex items-center justify-center overflow-hidden pointer-events-none"
+      style={clipStyle}
+    >
+      <video
+        ref={videoRef}
+        src={mediaUrl}
+        playsInline
+        preload="auto"
+        crossOrigin="anonymous"
+        className="w-full h-full object-cover"
+        muted={isMuted || clip.audio?.muted}
+        onLoadedMetadata={(e) => {
+          const v = e.currentTarget;
+          if (v && Math.abs(v.currentTime - targetTime) > 0.04) {
+            v.currentTime = targetTime;
+          }
+        }}
+        onLoadedData={() => {
+          setIsReady(true);
+          if (videoRef.current && Math.abs(videoRef.current.currentTime - targetTime) > 0.04) {
+            videoRef.current.currentTime = targetTime;
+          }
+        }}
+        onCanPlay={() => {
+          setIsReady(true);
+        }}
+        onError={(e) => {
+          console.error('Video element error on url:', mediaUrl, e);
+          setHasError(true);
+        }}
+      />
+    </div>
+  );
+}
+
+interface AudioClipItemProps {
+  clip: Clip;
+  timelineCurrentTime: number;
+  isPlaying: boolean;
+  isMuted: boolean;
+}
+
+function AudioClipItem({ clip, timelineCurrentTime, isPlaying, isMuted }: AudioClipItemProps) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [isReady, setIsReady] = useState(false);
+  const mediaUrl = resolveMediaUrl(clip.mediaUrl);
+  const speed = clip.audio?.speed || 1;
+  const sourceStart = clip.sourceStart || 0;
+  const targetTime = Math.max(0, (timelineCurrentTime - clip.start) * speed + sourceStart);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (!isPlaying) {
+      if (Math.abs(audio.currentTime - targetTime) > 0.04) {
+        audio.currentTime = targetTime;
+      }
+    } else {
+      if (Math.abs(audio.currentTime - targetTime) > 0.35) {
+        audio.currentTime = targetTime;
+      }
+    }
+  }, [targetTime, isPlaying, isReady]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    audio.playbackRate = speed;
+    audio.volume =
+      isMuted || clip.audio?.muted ? 0 : Math.min(1, Math.max(0, clip.audio?.volume ?? 1));
+
+    if (isPlaying) {
+      if (Math.abs(audio.currentTime - targetTime) > 0.15) {
+        audio.currentTime = targetTime;
+      }
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  }, [isPlaying, speed, isMuted, clip.audio?.muted, clip.audio?.volume]);
+
+  if (!mediaUrl) return null;
+
+  return (
+    <audio
+      ref={audioRef}
+      src={mediaUrl}
+      preload="auto"
+      crossOrigin="anonymous"
+      onCanPlay={() => setIsReady(true)}
+      onLoadedData={() => {
+        setIsReady(true);
+        if (audioRef.current) {
+          audioRef.current.currentTime = targetTime;
+        }
+      }}
+    />
+  );
+}
 
 export function PreviewPlayer() {
   const {
@@ -29,11 +212,55 @@ export function PreviewPlayer() {
   } = useEditorStore();
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [canvasDimensions, setCanvasDimensions] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
-  // Playback timer loop
+  const width = timeline?.width || 1920;
+  const height = timeline?.height || 1080;
+  const canvasAspectRatio = `${width} / ${height}`;
+
+  // Dynamically compute canvas dimensions based on container size and target aspect ratio
   useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const updateDimensions = () => {
+      const containerWidth = el.clientWidth - 32;
+      const containerHeight = el.clientHeight - 32;
+      if (containerWidth <= 0 || containerHeight <= 0) return;
+
+      const targetAspect = width / height;
+      let w = containerWidth;
+      let h = w / targetAspect;
+
+      if (h > containerHeight) {
+        h = containerHeight;
+        w = h * targetAspect;
+      }
+
+      setCanvasDimensions({
+        width: Math.floor(w),
+        height: Math.floor(h),
+      });
+    };
+
+    updateDimensions();
+
+    const resizeObserver = new ResizeObserver(updateDimensions);
+    resizeObserver.observe(el);
+
+    return () => resizeObserver.disconnect();
+  }, [width, height]);
+
+  // Smooth continuous playback timer loop
+  useEffect(() => {
+    if (!isPlaying) return;
+
     let animationFrameId: number;
     let lastTimestamp: number = performance.now();
 
@@ -41,30 +268,25 @@ export function PreviewPlayer() {
       const deltaSeconds = (timestamp - lastTimestamp) / 1000;
       lastTimestamp = timestamp;
 
-      if (isPlaying && timeline) {
-        const nextTime = currentTime + deltaSeconds;
-        if (nextTime >= (timeline.duration || 30)) {
-          setCurrentTime(0);
-          setIsPlaying(false);
-        } else {
-          setCurrentTime(nextTime);
-        }
-      }
+      const current = useEditorStore.getState().currentTime;
+      const duration = timeline?.duration || 30;
+      const nextTime = current + deltaSeconds;
 
-      if (isPlaying) {
+      if (nextTime >= duration) {
+        setCurrentTime(0);
+        setIsPlaying(false);
+      } else {
+        setCurrentTime(nextTime);
         animationFrameId = requestAnimationFrame(loop);
       }
     };
 
-    if (isPlaying) {
-      lastTimestamp = performance.now();
-      animationFrameId = requestAnimationFrame(loop);
-    }
+    animationFrameId = requestAnimationFrame(loop);
 
     return () => {
-      if (animationFrameId) cancelAnimationFrame(animationFrameId);
+      cancelAnimationFrame(animationFrameId);
     };
-  }, [isPlaying, currentTime, timeline, setCurrentTime, setIsPlaying]);
+  }, [isPlaying, timeline?.duration, setCurrentTime, setIsPlaying]);
 
   // Spacebar play/pause shortcut
   useEffect(() => {
@@ -100,35 +322,50 @@ export function PreviewPlayer() {
 
   // Determine active clips at the current playhead
   const activeClips: { clip: Clip; trackIndex: number }[] = [];
+  const activeAudioClips: Clip[] = [];
+
   if (timeline) {
     timeline.tracks.forEach((track) => {
       if (!track.isVisible) return;
       track.clips.forEach((clip) => {
         if (currentTime >= clip.start && currentTime < clip.start + clip.duration) {
-          activeClips.push({ clip, trackIndex: track.index });
+          if (clip.type === 'audio') {
+            activeAudioClips.push(clip);
+          } else {
+            activeClips.push({ clip, trackIndex: track.index });
+          }
         }
       });
     });
   }
-
-  // Calculate aspect ratio dimensions
-  const width = timeline?.width || 1920;
-  const height = timeline?.height || 1080;
-  const canvasAspectRatio = `${width} / ${height}`;
 
   return (
     <div
       ref={containerRef}
       className="flex-1 h-full flex flex-col bg-[#070A0F] relative overflow-hidden select-none"
     >
+      {/* Background Audio Elements */}
+      {activeAudioClips.map((clip) => (
+        <AudioClipItem
+          key={clip.id}
+          clip={clip}
+          timelineCurrentTime={currentTime}
+          isPlaying={isPlaying}
+          isMuted={isMuted}
+        />
+      ))}
+
       {/* Viewport Canvas Container */}
-      <div className="flex-1 flex items-center justify-center p-4 min-h-0">
+      <div ref={viewportRef} className="flex-1 flex items-center justify-center p-4 min-h-0">
         <div
-          className="relative max-h-full max-w-full bg-black rounded-lg shadow-2xl border border-gray-800/80 overflow-hidden flex items-center justify-center transition-all"
+          onClick={togglePlayPause}
+          className="relative bg-black rounded-lg shadow-2xl border border-gray-800/80 overflow-hidden flex items-center justify-center transition-all cursor-pointer"
           style={{
-            aspectRatio: canvasAspectRatio,
-            maxHeight: '100%',
+            width: canvasDimensions.width > 0 ? `${canvasDimensions.width}px` : '100%',
+            height: canvasDimensions.height > 0 ? `${canvasDimensions.height}px` : '100%',
             maxWidth: '100%',
+            maxHeight: '100%',
+            aspectRatio: canvasAspectRatio,
           }}
         >
           {/* Active Visual Clips Layer */}
@@ -163,32 +400,48 @@ export function PreviewPlayer() {
               zIndex: transform.zIndex || 1,
             };
 
-            // Image or Video Clip
-            if (clip.type === 'video' || clip.type === 'image') {
+            // Video Clip
+            if (clip.type === 'video') {
+              if (clip.mediaUrl) {
+                return (
+                  <VideoClipItem
+                    key={clip.id}
+                    clip={clip}
+                    timelineCurrentTime={currentTime}
+                    isPlaying={isPlaying}
+                    isMuted={isMuted}
+                    clipStyle={clipStyle}
+                  />
+                );
+              }
+
+              return (
+                <div
+                  key={clip.id}
+                  className="w-full h-full bg-gradient-to-tr from-blue-900/60 via-indigo-900/40 to-gray-900 flex flex-col items-center justify-center p-4 text-center pointer-events-none"
+                  style={clipStyle}
+                >
+                  <div className="text-sm font-semibold text-white/90">{clip.name}</div>
+                  <div className="text-[11px] text-blue-300/80 mt-1 font-mono">
+                    {(currentTime - clip.start).toFixed(2)}s / {clip.duration.toFixed(2)}s
+                  </div>
+                </div>
+              );
+            }
+
+            // Image Clip
+            if (clip.type === 'image') {
+              const imgUrl = resolveMediaUrl(clip.mediaUrl);
               return (
                 <div
                   key={clip.id}
                   className="absolute inset-0 flex items-center justify-center overflow-hidden pointer-events-none"
                   style={clipStyle}
                 >
-                  {clip.mediaUrl ? (
-                    clip.type === 'video' ? (
-                      <video
-                        src={clip.mediaUrl}
-                        className="w-full h-full object-cover"
-                        muted={isMuted || clip.audio?.muted}
-                      />
-                    ) : (
-                      <img src={clip.mediaUrl} alt={clip.name} className="w-full h-full object-cover" />
-                    )
+                  {imgUrl ? (
+                    <img src={imgUrl} alt={clip.name} className="w-full h-full object-cover" />
                   ) : (
-                    // Fallback visual clip placeholder
-                    <div className="w-full h-full bg-gradient-to-tr from-blue-900/60 via-indigo-900/40 to-gray-900 flex flex-col items-center justify-center p-4 text-center">
-                      <div className="text-sm font-semibold text-white/90">{clip.name}</div>
-                      <div className="text-[11px] text-blue-300/80 mt-1 font-mono">
-                        {(currentTime - clip.start).toFixed(2)}s / {clip.duration.toFixed(2)}s
-                      </div>
-                    </div>
+                    <div className="text-xs text-gray-400">{clip.name}</div>
                   )}
                 </div>
               );
@@ -265,7 +518,11 @@ export function PreviewPlayer() {
             className="w-9 h-9 rounded-full bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center shadow-lg shadow-blue-600/30"
             title="Play / Pause (Space)"
           >
-            {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 ml-0.5 fill-current" />}
+            {isPlaying ? (
+              <Pause className="w-4 h-4 fill-current" />
+            ) : (
+              <Play className="w-4 h-4 ml-0.5 fill-current" />
+            )}
           </Button>
 
           <Button
@@ -305,4 +562,3 @@ export function PreviewPlayer() {
     </div>
   );
 }
-

@@ -35,6 +35,9 @@ import { AdminModule } from './admin/admin.module';
               index: false,
               setHeaders: (res) => {
                 res.setHeader('Access-Control-Allow-Origin', '*');
+                res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+                res.setHeader('Access-Control-Allow-Headers', 'Range, Authorization, Content-Type');
+                res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
                 res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
               },
             },

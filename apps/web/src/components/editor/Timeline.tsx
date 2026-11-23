@@ -174,7 +174,7 @@ export function Timeline() {
               duration={duration}
               zoom={zoom}
               fps={fps}
-              onSeek={(time) => setCurrentTime(time)}
+              onSeek={(time) => setCurrentTime(time, true)}
             />
           </div>
 
@@ -187,7 +187,7 @@ export function Timeline() {
                 zoom={zoom}
                 duration={duration}
                 fps={fps}
-                onSeek={(time) => setCurrentTime(time)}
+                onSeek={(time) => setCurrentTime(time, true)}
               />
             </div>
 

@@ -35,7 +35,7 @@ interface EditorState {
   dispatchCommand: (cmd: TimelineCommand) => void;
   undo: () => void;
   redo: () => void;
-  setCurrentTime: (time: number) => void;
+  setCurrentTime: (time: number, snapToFrame?: boolean) => void;
   setIsPlaying: (isPlaying: boolean) => void;
   togglePlayPause: () => void;
   setZoom: (zoom: number) => void;
@@ -130,16 +130,40 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     history.redo();
   },
 
-  setCurrentTime: (time) => {
+  setCurrentTime: (time, snapToFrame = false) => {
     const { timeline } = get();
     const maxDuration = timeline?.duration || 30;
     const clamped = Math.max(0, Math.min(time, maxDuration));
-    set({ currentTime: quantizeToFrames(clamped, timeline?.fps || 30) });
+    set({
+      currentTime: snapToFrame ? quantizeToFrames(clamped, timeline?.fps || 30) : clamped,
+    });
   },
 
   setIsPlaying: (isPlaying) => set({ isPlaying }),
 
-  togglePlayPause: () => set((state) => ({ isPlaying: !state.isPlaying })),
+  togglePlayPause: () => {
+    const { isPlaying, currentTime, timeline } = get();
+    if (!isPlaying) {
+      let maxEnd = 0;
+      if (timeline) {
+        for (const track of timeline.tracks) {
+          if (!track.isVisible) continue;
+          for (const clip of track.clips) {
+            const end = clip.start + clip.duration;
+            if (end > maxEnd) maxEnd = end;
+          }
+        }
+      }
+      const effectiveDuration = maxEnd > 0 ? maxEnd : (timeline?.duration || 30);
+
+      // If at or past the end of the video/timeline, restart from the beginning
+      if (currentTime >= effectiveDuration - 0.05) {
+        set({ currentTime: 0, isPlaying: true });
+        return;
+      }
+    }
+    set({ isPlaying: !isPlaying });
+  },
 
   setZoom: (zoom) => set({ zoom: Math.max(10, Math.min(zoom, 300)) }),
 

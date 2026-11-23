@@ -24,6 +24,7 @@ interface VideoClipItemProps {
   isPlaying: boolean;
   isMuted: boolean;
   clipStyle: React.CSSProperties;
+  effectiveDuration: number;
 }
 
 function VideoClipItem({
@@ -32,6 +33,7 @@ function VideoClipItem({
   isPlaying,
   isMuted,
   clipStyle,
+  effectiveDuration,
 }: VideoClipItemProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [hasError, setHasError] = useState(false);
@@ -127,6 +129,12 @@ function VideoClipItem({
         onError={(e) => {
           console.error('Video element error on url:', mediaUrl, e);
           setHasError(true);
+        }}
+        onEnded={() => {
+          if (clip.start + clip.duration >= effectiveDuration - 0.1) {
+            useEditorStore.getState().setCurrentTime(effectiveDuration, true);
+            useEditorStore.getState().setIsPlaying(false);
+          }
         }}
       />
     </div>
@@ -257,6 +265,19 @@ export function PreviewPlayer() {
     return () => resizeObserver.disconnect();
   }, [width, height]);
 
+  // Calculate effective end time of clips or fallback to timeline duration
+  let maxClipEnd = 0;
+  if (timeline) {
+    timeline.tracks.forEach((track) => {
+      if (!track.isVisible) return;
+      track.clips.forEach((clip) => {
+        const clipEnd = clip.start + clip.duration;
+        if (clipEnd > maxClipEnd) maxClipEnd = clipEnd;
+      });
+    });
+  }
+  const effectiveDuration = maxClipEnd > 0 ? maxClipEnd : (timeline?.duration || 30);
+
   // Smooth continuous playback timer loop
   useEffect(() => {
     if (!isPlaying) return;
@@ -269,14 +290,13 @@ export function PreviewPlayer() {
       lastTimestamp = timestamp;
 
       const current = useEditorStore.getState().currentTime;
-      const duration = timeline?.duration || 30;
       const nextTime = current + deltaSeconds;
 
-      if (nextTime >= duration) {
-        setCurrentTime(0);
-        setIsPlaying(false);
+      if (nextTime >= effectiveDuration) {
+        useEditorStore.getState().setCurrentTime(effectiveDuration, true);
+        useEditorStore.getState().setIsPlaying(false);
       } else {
-        setCurrentTime(nextTime);
+        useEditorStore.getState().setCurrentTime(nextTime, false);
         animationFrameId = requestAnimationFrame(loop);
       }
     };
@@ -286,7 +306,7 @@ export function PreviewPlayer() {
     return () => {
       cancelAnimationFrame(animationFrameId);
     };
-  }, [isPlaying, timeline?.duration, setCurrentTime, setIsPlaying]);
+  }, [isPlaying, effectiveDuration]);
 
   // Spacebar play/pause shortcut
   useEffect(() => {
@@ -316,9 +336,8 @@ export function PreviewPlayer() {
   };
 
   const fps = timeline?.fps || 30;
-  const duration = timeline?.duration || 30;
   const formattedCurrentTime = formatTimecode(currentTime, fps, true);
-  const formattedDuration = formatTimecode(duration, fps, false);
+  const formattedDuration = formatTimecode(effectiveDuration, fps, false);
 
   // Determine active clips at the current playhead
   const activeClips: { clip: Clip; trackIndex: number }[] = [];
@@ -411,6 +430,7 @@ export function PreviewPlayer() {
                     isPlaying={isPlaying}
                     isMuted={isMuted}
                     clipStyle={clipStyle}
+                    effectiveDuration={effectiveDuration}
                   />
                 );
               }
@@ -504,7 +524,7 @@ export function PreviewPlayer() {
         {/* Center: Play/Pause/Skip Controls */}
         <div className="flex items-center space-x-3">
           <Button
-            onClick={() => setCurrentTime(0)}
+            onClick={() => setCurrentTime(0, true)}
             variant="ghost"
             size="iconSm"
             title="Beginning (Home)"
@@ -526,7 +546,7 @@ export function PreviewPlayer() {
           </Button>
 
           <Button
-            onClick={() => setCurrentTime(duration)}
+            onClick={() => setCurrentTime(effectiveDuration, true)}
             variant="ghost"
             size="iconSm"
             title="End"

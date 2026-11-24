@@ -3,6 +3,7 @@ import { RenderingService } from './rendering.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/auth.decorators';
 import { RenderOptions, ApiResponse } from '@ai-video-studio/shared-types';
+import { Timeline } from '@ai-video-studio/video-schema';
 
 @Controller('render')
 @UseGuards(JwtAuthGuard)
@@ -13,13 +14,14 @@ export class RenderingController {
   async queueRender(
     @Param('projectId') projectId: string,
     @CurrentUser() user: any,
-    @Body() body: { workspaceId: string; options: RenderOptions }
+    @Body() body: { workspaceId: string; options: RenderOptions; timeline?: Timeline }
   ): Promise<ApiResponse> {
     const job = await this.renderingService.queueRender(
       projectId,
       body.workspaceId,
       user.id,
-      body.options
+      body.options,
+      body.timeline
     );
     return {
       success: true,

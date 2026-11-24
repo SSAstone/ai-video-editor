@@ -65,16 +65,26 @@ export class EditorGateway implements OnGatewayConnection, OnGatewayDisconnect {
    * Broadcast render progress to all clients observing the project
    */
   broadcastRenderProgress(payload: RenderProgressPayload) {
-    const room = `project:${payload.projectId}`;
-    this.server.to(room).emit(SocketEvents.RENDER_PROGRESS, payload);
+    if (!this.server) return;
+    try {
+      const room = `project:${payload.projectId}`;
+      this.server.to(room).emit(SocketEvents.RENDER_PROGRESS, payload);
+    } catch (err: any) {
+      this.logger.warn(`Failed to broadcast render progress: ${err.message}`);
+    }
   }
 
   /**
    * Broadcast render completion to all clients observing the project
    */
   broadcastRenderCompleted(payload: RenderCompletedPayload) {
-    const room = `project:${payload.projectId}`;
-    this.server.to(room).emit(SocketEvents.RENDER_COMPLETED, payload);
+    if (!this.server) return;
+    try {
+      const room = `project:${payload.projectId}`;
+      this.server.to(room).emit(SocketEvents.RENDER_COMPLETED, payload);
+    } catch (err: any) {
+      this.logger.warn(`Failed to broadcast render completed: ${err.message}`);
+    }
   }
 }
 

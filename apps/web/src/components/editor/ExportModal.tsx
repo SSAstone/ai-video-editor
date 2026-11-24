@@ -77,6 +77,7 @@ export function ExportModal({ isOpen, onClose }: ExportModalProps) {
     try {
       const { data } = await api.post(`/render/projects/${projectId}`, {
         workspaceId: workspace.id,
+        timeline,
         options: {
           format,
           resolution,

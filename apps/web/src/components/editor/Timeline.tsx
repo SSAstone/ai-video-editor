@@ -181,7 +181,10 @@ export function Timeline() {
           {/* Tracks Canvas with Playhead */}
           <div id="timeline-tracks-canvas" className="relative flex-1">
             {/* Playhead Overlay */}
-            <div className="absolute top-0 bottom-0 left-48 right-0 pointer-events-none">
+            <div
+              id="timeline-playhead-lane"
+              className="absolute top-0 bottom-0 left-48 right-0 pointer-events-none"
+            >
               <TimelinePlayhead
                 currentTime={currentTime}
                 zoom={zoom}

@@ -23,17 +23,25 @@ export function TimelinePlayhead({
 
   const handleMouseDown = (e: React.MouseEvent) => {
     e.stopPropagation();
+    e.preventDefault();
     isDraggingRef.current = true;
+
+    const playheadLane = document.getElementById('timeline-playhead-lane');
+    if (!playheadLane) return;
+
+    const updatePosition = (clientX: number) => {
+      const rect = playheadLane.getBoundingClientRect();
+      const clickX = clientX - rect.left;
+      const newTime = Math.max(0, Math.min(clickX / zoom, duration));
+      onSeek(newTime);
+    };
+
+    // Update position immediately on mouse down
+    updatePosition(e.clientX);
 
     const handleMouseMove = (moveEvt: MouseEvent) => {
       if (!isDraggingRef.current) return;
-      const trackCanvas = document.getElementById('timeline-tracks-canvas');
-      if (!trackCanvas) return;
-
-      const rect = trackCanvas.getBoundingClientRect();
-      const clickX = moveEvt.clientX - rect.left;
-      const newTime = Math.max(0, Math.min(clickX / zoom, duration));
-      onSeek(newTime);
+      updatePosition(moveEvt.clientX);
     };
 
     const handleMouseUp = () => {

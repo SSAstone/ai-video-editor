@@ -24,16 +24,35 @@ export function TimelineRuler({ duration, zoom, fps, onSeek }: TimelineRulerProp
     steps.push(i * stepSeconds);
   }
 
-  const handleRulerClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const seekTime = Math.max(0, Math.min(clickX / zoom, duration));
-    onSeek(seekTime);
+  const handleRulerMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const rulerEl = e.currentTarget;
+
+    const updateSeek = (clientX: number) => {
+      const rect = rulerEl.getBoundingClientRect();
+      const clickX = clientX - rect.left;
+      const seekTime = Math.max(0, Math.min(clickX / zoom, duration));
+      onSeek(seekTime);
+    };
+
+    updateSeek(e.clientX);
+
+    const handleMouseMove = (moveEvt: MouseEvent) => {
+      updateSeek(moveEvt.clientX);
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
   };
 
   return (
     <div
-      onClick={handleRulerClick}
+      onMouseDown={handleRulerMouseDown}
       className="h-7 bg-[#101726] border-b border-gray-800 relative cursor-pointer select-none overflow-hidden"
       style={{ width: `${totalWidth}px` }}
     >

@@ -7,22 +7,20 @@ import * as path from 'path';
 dotenv.config({ path: path.resolve(process.cwd(), '../../.env') });
 
 async function runMigrations() {
-  const connectionString =
-    process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/ai_video_studio';
-
-  console.log(`Running migrations against: ${connectionString.split('@')[1] || connectionString}`);
-
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    throw new Error('DATABASE_URL is not set');
+  }
   const pool = new Pool({ connectionString });
-  const db = drizzle(pool);
-
   try {
-    await migrate(db, { migrationsFolder: path.resolve(__dirname, '../../drizzle') });
-    console.log('Migrations executed successfully!');
-  } catch (error: any) {
-    console.error('Migration failed:', error.message);
+    await migrate(drizzle(pool), { migrationsFolder: path.resolve(__dirname, '../../drizzle') });
+    console.log('Migrations executed successfully');
   } finally {
     await pool.end();
   }
 }
 
-runMigrations();
+runMigrations().catch((err) => {
+  console.error('Migration failed:', err.message);
+  process.exit(1);
+});

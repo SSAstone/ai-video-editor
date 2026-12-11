@@ -12,6 +12,18 @@ export class UpdateClipCommand implements TimelineCommand {
     public readonly updates: Partial<Clip>
   ) {}
 
+  /** Combines this update with a later update of the same clip into a single command. */
+  mergeWith(next: UpdateClipCommand): UpdateClipCommand | null {
+    if (next.clipId !== this.clipId) return null;
+    const a = this.updates;
+    const b = next.updates;
+    const merged: Partial<Clip> = { ...a, ...b };
+    if (a.transform || b.transform) merged.transform = { ...a.transform, ...b.transform } as Clip['transform'];
+    if (a.audio || b.audio) merged.audio = { ...a.audio, ...b.audio } as Clip['audio'];
+    if (a.text || b.text) merged.text = { ...a.text, ...b.text } as Clip['text'];
+    return new UpdateClipCommand(this.clipId, merged);
+  }
+
   execute(timeline: Timeline): Timeline {
     let targetClip: Clip | null = null;
 

@@ -1,102 +1,69 @@
-import { drizzle } from 'drizzle-orm/node-postgres';
-import { Pool } from 'pg';
 import * as bcrypt from 'bcryptjs';
 import * as dotenv from 'dotenv';
 import * as path from 'path';
-import { v4 as uuidv4 } from 'uuid';
-import * as schema from './schema';
+import { randomBytes } from 'crypto';
+import { eq } from 'drizzle-orm';
+import { createDatabase, schema } from '@ai-video-studio/database';
 import { UserRole, WorkspaceRole } from '@ai-video-studio/shared-types';
+import { DEFAULT_PLANS } from '../billing/plans.seed';
 
 dotenv.config({ path: path.resolve(process.cwd(), '../../.env') });
 
-async function seed() {
-  const connectionString =
-    process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5432/ai_video_studio';
-  const pool = new Pool({ connectionString });
-  const db = drizzle(pool, { schema });
+const ADMIN_EMAIL = process.env.SEED_ADMIN_EMAIL ?? 'admin@aivideostudio.local';
 
-  console.log('Seeding initial data...');
+async function seed() {
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) throw new Error('DATABASE_URL is not set');
+  const { db, pool } = createDatabase(connectionString, 2);
 
   try {
-    // 1. Seed Plans
-    const freePlanId = uuidv4();
-    const proPlanId = uuidv4();
+    // Plans (idempotent)
+    for (const plan of DEFAULT_PLANS) {
+      await db.insert(schema.plans).values({ ...plan, isActive: true }).onConflictDoNothing({ target: schema.plans.code });
+    }
 
-    await db
-      .insert(schema.plans)
-      .values([
-        {
-          id: freePlanId,
-          name: 'Starter Free',
-          code: 'free',
-          monthlyCredits: 100,
-          maxResolution: '1080p',
-          maxStorageMb: 2000,
-          priceMonthlyCents: 0,
-          features: ['1080p MP4 Export', 'Basic AI Prompts', '100 Credits/mo', '2GB Storage'],
-          isActive: true,
-        },
-        {
-          id: proPlanId,
-          name: 'Pro Creator',
-          code: 'pro',
-          monthlyCredits: 1000,
-          maxResolution: '4k',
-          maxStorageMb: 50000,
-          priceMonthlyCents: 1900,
-          features: ['4K MP4 Export', 'Unlimited AI Editing Plans', 'Auto Subtitles', 'Silence Removal', '50GB Storage'],
-          isActive: true,
-        },
-      ])
-      .onConflictDoNothing();
+    const [existing] = await db.select().from(schema.users).where(eq(schema.users.email, ADMIN_EMAIL)).limit(1);
+    if (existing) {
+      console.log(`Admin ${ADMIN_EMAIL} already exists – nothing to do.`);
+      return;
+    }
 
-    // 2. Seed Default Admin User
-    const adminId = uuidv4();
-    const salt = await bcrypt.genSalt(10);
-    const passwordHash = await bcrypt.hash('admin123456', salt);
+    const password = process.env.SEED_ADMIN_PASSWORD ?? randomBytes(9).toString('base64url');
+    const passwordHash = await bcrypt.hash(password, 12);
+    const [freePlan] = await db.select().from(schema.plans).where(eq(schema.plans.code, 'free')).limit(1);
 
-    await db
-      .insert(schema.users)
-      .values({
-        id: adminId,
-        email: 'admin@aivideostudio.local',
-        passwordHash,
-        fullName: 'Studio Admin',
-        role: UserRole.SUPER_ADMIN,
-        isEmailVerified: true,
-      })
-      .onConflictDoNothing();
+    await db.transaction(async (tx) => {
+      const [admin] = await tx
+        .insert(schema.users)
+        .values({ email: ADMIN_EMAIL, passwordHash, fullName: 'Studio Admin', role: UserRole.SUPER_ADMIN, isEmailVerified: true })
+        .returning();
+      const [ws] = await tx
+        .insert(schema.workspaces)
+        .values({ name: 'Studio Workspace', slug: `studio-${randomBytes(3).toString('hex')}`, ownerId: admin.id, creditBalance: 1000 })
+        .returning();
+      await tx.insert(schema.workspaceMembers).values({ workspaceId: ws.id, userId: admin.id, role: WorkspaceRole.OWNER });
+      await tx.insert(schema.subscriptions).values({
+        workspaceId: ws.id,
+        planId: freePlan.id,
+        currentPeriodEnd: new Date(Date.now() + 30 * 86_400_000),
+      });
+      await tx.insert(schema.creditTransactions).values({
+        workspaceId: ws.id,
+        amount: 1000,
+        balanceAfter: 1000,
+        type: 'subscription_grant',
+        description: 'Seed credits',
+      });
+    });
 
-    // 3. Seed Default Workspace
-    const workspaceId = uuidv4();
-    await db
-      .insert(schema.workspaces)
-      .values({
-        id: workspaceId,
-        name: 'Default Studio Workspace',
-        slug: 'default-studio-workspace',
-        ownerId: adminId,
-        creditBalance: 1000,
-      })
-      .onConflictDoNothing();
-
-    await db
-      .insert(schema.workspaceMembers)
-      .values({
-        id: uuidv4(),
-        workspaceId,
-        userId: adminId,
-        role: WorkspaceRole.OWNER,
-      })
-      .onConflictDoNothing();
-
-    console.log('Seed completed successfully!');
-    console.log('Default Admin: admin@aivideostudio.local / admin123456');
-  } catch (error: any) {
-    console.error('Seed error:', error.message);
+    console.log(`Created SUPER_ADMIN ${ADMIN_EMAIL}`);
+    if (!process.env.SEED_ADMIN_PASSWORD) console.log(`Generated password (shown once): ${password}`);
   } finally {
     await pool.end();
   }
 }
 
-seed();
+seed().catch((err) => {
+  console.error('Seed failed:', err.message);
+  process.exit(1);
+});

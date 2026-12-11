@@ -31,7 +31,7 @@ export function TimelineRuler({ duration, zoom, fps, onSeek }: TimelineRulerProp
     const updateSeek = (clientX: number) => {
       const rect = rulerEl.getBoundingClientRect();
       const clickX = clientX - rect.left;
-      const seekTime = Math.max(0, Math.min(clickX / zoom, duration));
+      const seekTime = Math.max(0, clickX / zoom);
       onSeek(seekTime);
     };
 

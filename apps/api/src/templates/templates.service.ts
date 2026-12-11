@@ -1,105 +1,83 @@
-import { Injectable } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
-import { templates } from '../database/schema';
-import { Timeline, AspectRatioPreset } from '@ai-video-studio/video-schema';
+import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { count, eq } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
+import { Timeline, TimelineSchema } from '@ai-video-studio/video-schema';
+import { DatabaseService } from '../database/database.service';
+import { editorVersions, projects, templates } from '../database/schema';
+import { buildDefaultTemplates } from './default-templates';
 
 @Injectable()
-export class TemplatesService {
+export class TemplatesService implements OnModuleInit {
+  private readonly logger = new Logger(TemplatesService.name);
+
   constructor(private readonly databaseService: DatabaseService) {}
 
-  async getTemplates() {
-    if (this.databaseService.isHealthy) {
-      const records = await this.databaseService.db.select().from(templates);
-      if (records.length > 0) return records;
-    }
+  private get db() {
+    return this.databaseService.db;
+  }
 
-    // Default starter templates
-    return [
-      {
-        id: 'tpl-reels-hook',
-        name: 'TikTok/Reels Punchy Hook',
-        description: '9:16 vertical template with animated title and center frame for high viewer retention.',
-        category: 'Social Media',
-        thumbnailUrl: null,
-        aspectRatio: '9:16',
-        timeline: {
-          id: 'tpl-reels-hook',
-          name: 'TikTok/Reels Hook',
-          width: 1080,
-          height: 1920,
-          fps: 30,
-          duration: 15,
-          backgroundColor: '#0f172a',
-          tracks: [
-            {
-              id: uuidv4(),
-              type: 'video',
-              name: 'Main Video',
-              index: 0,
-              isLocked: false,
-              isMuted: false,
-              isVisible: true,
-              clips: [],
-            },
-            {
-              id: uuidv4(),
-              type: 'text',
-              name: 'Hook Title',
-              index: 1,
-              isLocked: false,
-              isMuted: false,
-              isVisible: true,
-              clips: [
-                {
-                  id: uuidv4(),
-                  trackId: 'text-track',
-                  name: 'Hook Text',
-                  type: 'text',
-                  start: 0,
-                  duration: 3,
-                  transform: { x: 0, y: -200, scale: 1, rotation: 0, opacity: 1, zIndex: 10 },
-                  audio: { volume: 1, muted: false, speed: 1, fadeInDuration: 0, fadeOutDuration: 0, pan: 0 },
-                  text: {
-                    content: 'STOP SCROLLING 🚨',
-                    fontFamily: 'Inter, sans-serif',
-                    fontSize: 64,
-                    fontWeight: '900',
-                    fontStyle: 'normal',
-                    color: '#FFE600',
-                    backgroundColor: 'rgba(0,0,0,0.8)',
-                    textAlign: 'center',
-                    padding: 16,
-                    borderRadius: 8,
-                  },
-                  effects: [],
-                },
-              ],
-            },
-          ],
-          version: 1,
-        },
-      },
-      {
-        id: 'tpl-youtube-intro',
-        name: '16:9 YouTube Cinematic',
-        description: '16:9 widescreen layout with lower third title and cinematic aspect.',
-        category: 'YouTube',
-        thumbnailUrl: null,
-        aspectRatio: '16:9',
-        timeline: {
-          id: 'tpl-youtube-intro',
-          name: '16:9 Cinematic',
-          width: 1920,
-          height: 1080,
-          fps: 30,
-          duration: 30,
-          backgroundColor: '#000000',
-          tracks: [],
-          version: 1,
-        },
-      },
-    ];
+  /** Seeds the built-in templates the first time the table is empty. */
+  async onModuleInit() {
+    const [{ value }] = await this.db.select({ value: count() }).from(templates);
+    if (Number(value) > 0) return;
+    await this.db.insert(templates).values(
+      buildDefaultTemplates().map((t) => ({ ...t, isPublic: true }))
+    );
+    this.logger.log('Seeded default templates');
+  }
+
+  getTemplates() {
+    return this.db.select().from(templates).where(eq(templates.isPublic, true)).orderBy(templates.name);
+  }
+
+  async getTemplate(id: string) {
+    const [tpl] = await this.db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl || !tpl.isPublic) throw new NotFoundException('Template not found');
+    return tpl;
+  }
+
+  /** Instantiates a template as a new project with fresh track / clip ids. */
+  async createProjectFromTemplate(templateId: string, workspaceId: string, userId: string, name?: string) {
+    const tpl = await this.getTemplate(templateId);
+    const source = TimelineSchema.parse(tpl.timeline);
+    const projectId = uuidv4();
+
+    const trackIds = new Map<string, string>();
+    const tracks = source.tracks.map((t) => {
+      const id = uuidv4();
+      trackIds.set(t.id, id);
+      return { ...t, id };
+    });
+    tracks.forEach((t, i) => {
+      t.clips = source.tracks[i].clips.map((c) => ({ ...c, id: uuidv4(), trackId: t.id }));
+    });
+
+    const projectName = (name ?? tpl.name).trim();
+    const timeline: Timeline = { ...source, id: projectId, name: projectName, tracks, version: 1 };
+
+    return this.db.transaction(async (tx) => {
+      const [project] = await tx
+        .insert(projects)
+        .values({
+          id: projectId,
+          workspaceId,
+          name: projectName,
+          aspectRatio: tpl.aspectRatio,
+          width: timeline.width,
+          height: timeline.height,
+          fps: timeline.fps,
+          duration: timeline.duration,
+          timeline,
+        })
+        .returning();
+      await tx.insert(editorVersions).values({
+        projectId,
+        userId,
+        versionNumber: 1,
+        timeline,
+        changeSummary: `Created from template "${tpl.name}"`,
+      });
+      return project;
+    });
   }
 }
-

@@ -7,6 +7,8 @@ export * from './commands/split-clip';
 export * from './commands/update-clip';
 export * from './commands/add-track';
 export * from './commands/remove-track';
+export * from './commands/update-track';
+export * from './commands/replace-timeline';
 export * from './commands/factory';
 export * from './history/history-manager';
 export * from './utils/time';

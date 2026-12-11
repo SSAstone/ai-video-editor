@@ -2,9 +2,9 @@
 
 import React from 'react';
 import { useAuthStore } from '../../stores/auth.store';
-import { Film, Sparkles, Coins, LogOut, ChevronDown, Plus } from 'lucide-react';
+import { Film, LogOut, Plus } from 'lucide-react';
 import { Button } from '../ui/button';
-import { Badge } from '../ui/badge';
+import { CreditsBadge } from '../CreditsBadge';
 import Link from 'next/link';
 
 export function TopNav({
@@ -12,7 +12,7 @@ export function TopNav({
 }: {
   onCreateProject: () => void;
 }) {
-  const { user, workspace, logout } = useAuthStore();
+  const { user, workspace, workspaces, setWorkspace, logout } = useAuthStore();
 
   return (
     <header className="h-14 border-b border-gray-800 bg-gray-900/60 backdrop-blur px-6 flex items-center justify-between sticky top-0 z-40">
@@ -31,17 +31,32 @@ export function TopNav({
 
         {workspace && (
           <div className="hidden sm:flex items-center space-x-2 bg-gray-800/80 px-3 py-1 rounded-md text-xs font-medium text-gray-300 border border-gray-700/60">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span>{workspace.name}</span>
+            <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+            {workspaces.length > 1 ? (
+              <select
+                value={workspace.id}
+                onChange={(e) => {
+                  const next = workspaces.find((w) => w.id === e.target.value);
+                  if (next) setWorkspace(next);
+                }}
+                className="bg-transparent focus:outline-none cursor-pointer"
+                aria-label="Workspace"
+              >
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id} className="bg-gray-900">
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span>{workspace.name}</span>
+            )}
           </div>
         )}
       </div>
 
       <div className="flex items-center space-x-3">
-        <div className="flex items-center space-x-1.5 bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 rounded-md text-xs font-medium text-amber-400">
-          <Coins className="w-3.5 h-3.5" />
-          <span>100 Credits</span>
-        </div>
+        <CreditsBadge />
 
         <Button
           onClick={onCreateProject}
@@ -59,7 +74,7 @@ export function TopNav({
             </div>
             <span className="text-xs text-gray-300 hidden md:inline">{user.fullName}</span>
             <Button
-              onClick={logout}
+              onClick={() => void logout()}
               variant="ghost"
               size="iconSm"
               className="text-gray-400 hover:text-red-400"

@@ -1,42 +1,89 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { count, desc, eq } from 'drizzle-orm';
+import { QUEUE_MEDIA, QUEUE_RENDER, UserRole } from '@ai-video-studio/shared-types';
 import { DatabaseService } from '../database/database.service';
-import { users, workspaces, projects, renderJobs, mediaAssets } from '../database/schema';
-import { count } from 'drizzle-orm';
+import { auditLogs, mediaAssets, projects, renderJobs, users, workspaces } from '../database/schema';
 
 @Injectable()
 export class AdminService {
-  constructor(private readonly databaseService: DatabaseService) {}
+  constructor(
+    private readonly databaseService: DatabaseService,
+    @InjectQueue(QUEUE_RENDER) private readonly renderQueue: Queue,
+    @InjectQueue(QUEUE_MEDIA) private readonly mediaQueue: Queue
+  ) {}
+
+  private get db() {
+    return this.databaseService.db;
+  }
 
   async getSystemStats() {
-    if (this.databaseService.isHealthy) {
-      const [userCount] = await this.databaseService.db.select({ value: count() }).from(users);
-      const [workspaceCount] = await this.databaseService.db.select({ value: count() }).from(workspaces);
-      const [projectCount] = await this.databaseService.db.select({ value: count() }).from(projects);
-      const [jobCount] = await this.databaseService.db.select({ value: count() }).from(renderJobs);
-      const [mediaCount] = await this.databaseService.db.select({ value: count() }).from(mediaAssets);
-
-      return {
-        totalUsers: Number(userCount.value),
-        totalWorkspaces: Number(workspaceCount.value),
-        totalProjects: Number(projectCount.value),
-        totalRenderJobs: Number(jobCount.value),
-        totalMediaAssets: Number(mediaCount.value),
-        systemStatus: 'healthy',
-        activeWorkers: 1,
-        ffmpegStatus: 'available',
-      };
-    }
-
+    const total = async (table: typeof users | typeof workspaces | typeof projects | typeof renderJobs | typeof mediaAssets) => {
+      const [row] = await this.db.select({ value: count() }).from(table);
+      return Number(row.value);
+    };
+    const [totalUsers, totalWorkspaces, totalProjects, totalRenderJobs, totalMediaAssets] = await Promise.all([
+      total(users),
+      total(workspaces),
+      total(projects),
+      total(renderJobs),
+      total(mediaAssets),
+    ]);
+    const [renderCounts, mediaCounts, renderWorkers, mediaWorkers] = await Promise.all([
+      this.renderQueue.getJobCounts('waiting', 'active', 'failed', 'delayed'),
+      this.mediaQueue.getJobCounts('waiting', 'active', 'failed', 'delayed'),
+      this.renderQueue.getWorkers(),
+      this.mediaQueue.getWorkers(),
+    ]);
     return {
-      totalUsers: 1,
-      totalWorkspaces: 1,
-      totalProjects: 3,
-      totalRenderJobs: 1,
-      totalMediaAssets: 5,
-      systemStatus: 'local_development',
-      activeWorkers: 1,
-      ffmpegStatus: 'available',
+      totalUsers,
+      totalWorkspaces,
+      totalProjects,
+      totalRenderJobs,
+      totalMediaAssets,
+      queues: { render: renderCounts, media: mediaCounts },
+      activeWorkers: { render: renderWorkers.length, media: mediaWorkers.length },
+      systemStatus: 'healthy',
     };
   }
-}
 
+  listUsers(limit = 50, offset = 0) {
+    return this.db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        role: users.role,
+        isEmailVerified: users.isEmailVerified,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .orderBy(desc(users.createdAt))
+      .limit(Math.min(limit, 200))
+      .offset(offset);
+  }
+
+  async setUserRole(actorId: string, userId: string, role: UserRole) {
+    const [updated] = await this.db
+      .update(users)
+      .set({ role, updatedAt: new Date() })
+      .where(eq(users.id, userId))
+      .returning({ id: users.id, email: users.email, role: users.role });
+    if (!updated) throw new NotFoundException('User not found');
+    await this.audit(actorId, 'user.role_changed', 'user', userId, { role });
+    return updated;
+  }
+
+  listRenderJobs(limit = 50) {
+    return this.db.select().from(renderJobs).orderBy(desc(renderJobs.createdAt)).limit(Math.min(limit, 200));
+  }
+
+  listAuditLogs(limit = 100) {
+    return this.db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(Math.min(limit, 500));
+  }
+
+  async audit(userId: string, action: string, resourceType: string, resourceId?: string, details?: Record<string, unknown>) {
+    await this.db.insert(auditLogs).values({ userId, action, resourceType, resourceId, details });
+  }
+}

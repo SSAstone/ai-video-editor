@@ -1,41 +1,42 @@
+import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe, Logger } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import helmet from 'helmet';
 import { AppModule } from './app.module';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, { bufferLogs: false });
+  const config = app.get(ConfigService);
 
-  const configService = app.get(ConfigService);
-  const port = configService.get<number>('API_PORT') || 4000;
-
-  // CORS configuration for local frontend
+  app.use(
+    helmet({
+      // uploaded media is embedded by the web app on another origin
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    })
+  );
+  // in-flight uploads / render scratch space must never be publicly readable
+  app.use('/storage/temp', (_req: unknown, res: { status: (c: number) => { end: () => void } }) => res.status(404).end());
   app.enableCors({
-    origin: '*',
+    origin: config.getOrThrow<string>('CORS_ORIGINS').split(',').map((o) => o.trim()),
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     credentials: true,
   });
 
-  // Global validation pipe
-  app.useGlobalPipes(
-    new ValidationPipe({
-      whitelist: true,
-      transform: true,
-      forbidNonWhitelisted: false,
-    })
-  );
-
-  // Global exception filter
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: true }));
   app.useGlobalFilters(new AllExceptionsFilter());
+  app.setGlobalPrefix('api', { exclude: ['health'] });
+  app.enableShutdownHooks();
 
-  // Global API prefix
-  app.setGlobalPrefix('api');
-
+  const port = config.getOrThrow<number>('API_PORT');
   await app.listen(port);
-  logger.log(`AI Video Studio API server listening on http://localhost:${port}/api`);
+  logger.log(`API listening on http://localhost:${port}/api`);
 }
 
-bootstrap();
-
+bootstrap().catch((err) => {
+  // eslint-disable-next-line no-console
+  console.error('Failed to start API:', err);
+  process.exit(1);
+});

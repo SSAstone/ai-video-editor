@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, boolean, jsonb, timestamp } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, varchar, text, boolean, jsonb, timestamp, index } from 'drizzle-orm/pg-core';
 import { users } from './users';
 import { workspaces } from './workspaces';
 
@@ -26,7 +26,7 @@ export const notifications = pgTable('notifications', {
   isRead: boolean('is_read').notNull().default(false),
   data: jsonb('data'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('notifications_user_idx').on(t.userId, t.isRead)]);
 
 export const auditLogs = pgTable('audit_logs', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -38,5 +38,5 @@ export const auditLogs = pgTable('audit_logs', {
   details: jsonb('details'),
   ipAddress: varchar('ip_address', { length: 50 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('audit_logs_workspace_idx').on(t.workspaceId, t.createdAt)]);
 

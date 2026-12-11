@@ -15,3 +15,6 @@ storage/temp/*
 .env.local
 coverage
 
+apps/api/storage/
+apps/*/storage/
+*.tsbuildinfo

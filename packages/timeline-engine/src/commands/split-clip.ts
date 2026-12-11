@@ -6,7 +6,7 @@ export class SplitClipCommand implements TimelineCommand {
   readonly id = Math.random().toString(36).substring(2, 9);
   readonly name = 'Split Clip';
 
-  private originalDuration: number | null = null;
+  private originalClip: Clip | null = null;
   private createdClip: Clip | null = null;
   private trackId: string | null = null;
 
@@ -42,7 +42,7 @@ export class SplitClipCommand implements TimelineCommand {
       return timeline;
     }
 
-    this.originalDuration = targetClip.duration;
+    this.originalClip = targetClip;
     this.trackId = targetTrackId;
 
     const firstHalfDuration = quantizeToFrames(splitPoint - clipStart, fps);
@@ -59,6 +59,8 @@ export class SplitClipCommand implements TimelineCommand {
       start: splitPoint,
       duration: secondHalfDuration,
       sourceStart: secondHalfSourceStart,
+      // the incoming transition belongs to the first half only
+      transitionIn: undefined,
     };
 
     this.createdClip = secondHalfClip;
@@ -70,7 +72,8 @@ export class SplitClipCommand implements TimelineCommand {
         clips: track.clips
           .map((c) => {
             if (c.id === this.clipId) {
-              return { ...c, duration: firstHalfDuration };
+              // the outgoing transition belongs to the second half only
+              return { ...c, duration: firstHalfDuration, transitionOut: undefined };
             }
             return c;
           })
@@ -87,11 +90,11 @@ export class SplitClipCommand implements TimelineCommand {
   }
 
   undo(timeline: Timeline): Timeline {
-    if (this.originalDuration === null || !this.trackId) {
+    if (this.originalClip === null || !this.trackId) {
       return timeline;
     }
 
-    const origDuration = this.originalDuration;
+    const originalClip = this.originalClip;
     const targetTrackId = this.trackId;
 
     const newTracks = timeline.tracks.map((track) => {
@@ -102,7 +105,7 @@ export class SplitClipCommand implements TimelineCommand {
           .filter((c) => c.id !== this.newClipId)
           .map((c) => {
             if (c.id === this.clipId) {
-              return { ...c, duration: origDuration };
+              return originalClip;
             }
             return c;
           })

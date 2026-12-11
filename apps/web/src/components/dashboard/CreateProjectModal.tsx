@@ -13,15 +13,17 @@ import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { AspectRatioPreset, AspectRatioType } from '@ai-video-studio/video-schema';
-import { Smartphone, Monitor, Square, Tv, Clapperboard, Sparkles } from 'lucide-react';
+import { Smartphone, Monitor, Square, Tv, Clapperboard } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { api } from '../../lib/api';
 import { useAuthStore } from '../../stores/auth.store';
+import { getErrorMessage } from '../../lib/api';
+import type { ProjectCardItem } from './ProjectGrid';
 
 interface CreateProjectModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onProjectCreated?: (project: any) => void;
+  onProjectCreated?: (project: ProjectCardItem) => void;
 }
 
 const PRESET_ICONS: Record<string, React.ReactNode> = {
@@ -39,17 +41,18 @@ export function CreateProjectModal({ isOpen, onClose, onProjectCreated }: Create
   const [aspectRatio, setAspectRatio] = useState<AspectRatioType>('LANDSCAPE_16_9');
   const [duration, setDuration] = useState(30);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || !workspace?.id) return;
+    setError(null);
 
     setIsSubmitting(true);
     try {
-      const workspaceId = workspace?.id || 'default-workspace';
       const { data } = await api.post('/projects', {
-        workspaceId,
-        name,
+        workspaceId: workspace.id,
+        name: name.trim(),
         aspectRatio,
         duration,
       });
@@ -62,7 +65,7 @@ export function CreateProjectModal({ isOpen, onClose, onProjectCreated }: Create
         router.push(`/editor/${data.data.id}`);
       }
     } catch (err) {
-      console.error('Failed to create project:', err);
+      setError(getErrorMessage(err, 'Failed to create the project.'));
     } finally {
       setIsSubmitting(false);
     }
@@ -141,10 +144,14 @@ export function CreateProjectModal({ isOpen, onClose, onProjectCreated }: Create
               min={5}
               max={3600}
               value={duration}
-              onChange={(e) => setDuration(Number(e.target.value))}
+              onChange={(e) => setDuration(Math.min(3600, Math.max(5, Number(e.target.value) || 5)))}
               className="bg-gray-800/80 border-gray-700 text-sm"
             />
           </div>
+
+          {error && (
+            <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs">{error}</div>
+          )}
 
           <DialogFooter className="pt-2">
             <Button
@@ -158,7 +165,7 @@ export function CreateProjectModal({ isOpen, onClose, onProjectCreated }: Create
             </Button>
             <Button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || !workspace?.id}
               size="sm"
               className="bg-blue-600 hover:bg-blue-500 text-white font-medium shadow-md shadow-blue-600/30"
             >

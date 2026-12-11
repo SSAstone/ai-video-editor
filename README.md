@@ -89,53 +89,41 @@ ai-video-studio/
 ## 3. Quick Start Guide
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) v20+ or v24+
-- [pnpm](https://pnpm.io/) v9+ or v10+
-- [Docker](https://www.docker.com/) (Optional: for local PostgreSQL & Redis containers)
-- [FFmpeg](https://ffmpeg.org/) (Installed locally on system path or custom path via `.env`)
+- Node.js 20+ and pnpm 10+
+- PostgreSQL 16 and Redis 7 (`docker compose up -d`, or install them natively, e.g. `brew install postgresql@16 redis`)
+- FFmpeg/FFprobe: used from `PATH`, otherwise the bundled npm binaries (`@ffmpeg-installer`, `@ffprobe-installer`) are used automatically
 
-### Step 1: Start Local Database & Redis (Optional Docker Compose)
+### Step 1: Configure
 ```bash
-docker-compose up -d
+cp .env.example .env     # then set JWT_SECRET (>= 32 chars) and DATABASE_URL
+docker compose up -d     # PostgreSQL + Redis
 ```
-> Note: If Docker is not running, the application includes automatic in-memory fallbacks so you can test and explore immediately!
+The API validates its configuration at boot and **refuses to start** if PostgreSQL or Redis is unreachable
+or the config is invalid. There are no in-memory fallbacks.
 
-### Step 2: Install Monorepo Dependencies
+### Step 2: Install, build shared packages, migrate, seed
 ```bash
 pnpm install
-```
-
-### Step 3: Run Database Migrations & Seed Initial Data
-```bash
-pnpm db:generate
+pnpm build                # workers import the built shared packages
 pnpm db:migrate
-pnpm db:seed
+pnpm db:seed              # plans + a SUPER_ADMIN; a random password is printed once (or set SEED_ADMIN_PASSWORD)
 ```
-Default Administrator credentials:
-- **Email:** `admin@aivideostudio.local`
-- **Password:** `admin123456`
 
-### Step 4: Run the Complete Studio in Development
+### Step 3: Run everything (API + web + render worker + media worker)
 ```bash
 pnpm dev
 ```
-- **Web Editor:** [http://localhost:3000](http://localhost:3000)
-- **API Server:** [http://localhost:4000/api](http://localhost:4000/api)
+- Web editor: http://localhost:3000, API: http://localhost:4000/api, health: http://localhost:4000/health
+- Uploads need the **media worker** and exports need the **render worker** running (both are started by `pnpm dev`).
+- Use an absolute `LOCAL_STORAGE_PATH` if you start the API and workers from different directories.
 
-Or run individual apps:
-```bash
-# Start API only
-pnpm --filter @ai-video-studio/api dev
-
-# Start Web Editor only
-pnpm --filter @ai-video-studio/web dev
-
-# Start Rendering Worker only
-pnpm --filter @ai-video-studio/render-worker dev
-
-# Start Media Worker only
-pnpm --filter @ai-video-studio/media-worker dev
-```
+### Configuration notes
+- `AI_PROVIDER`: `none` (AI endpoints return 503) | `local` (deterministic rule-based planner + real ffmpeg silence/scene analysis) | `openai` | `gemini` (need API keys). Automatic subtitles need a transcription-capable provider (`openai`); with any other provider the endpoint returns 503 and never invents text.
+- Rendering uses FFmpeg only. Remotion is intentionally **not** integrated (see `apps/render-worker/README.md`).
+- Render output is MP4 (H.264/AAC). Unsupported transitions/effects/text styles are reported as warnings on the render job.
+- Text rendering needs a font; set `FONT_PATH` to a font with the glyphs you need (e.g. Bengali).
+- Paid plans need a payment provider, which is not integrated: only free plans are self-service; a SUPER_ADMIN can assign plans and grant credits.
+- Uploaded files are served from `/storage/<key>` with unguessable UUID keys (not authenticated, so that `<video>` tags work). Put an authenticating proxy / signed URLs in front before exposing this publicly.
 
 ---
 
@@ -157,7 +145,8 @@ pnpm --filter @ai-video-studio/media-worker dev
 ### Authentication (`/api/auth`)
 - `POST /auth/register` – Create user, default workspace, and grant 100 free credits
 - `POST /auth/login` – Authenticate with email & password, return JWT tokens
-- `POST /auth/refresh` – Issue refreshed access token
+- `POST /auth/refresh` – Rotate refresh token (reuse of an old token revokes all sessions)
+- `POST /auth/logout`, `/auth/forgot-password`, `/auth/reset-password`, `/auth/verify-email`, `/auth/resend-verification`
 - `GET /auth/me` – Get authenticated user profile
 
 ### Projects (`/api/projects`)
@@ -175,16 +164,22 @@ pnpm --filter @ai-video-studio/media-worker dev
 
 ### AI Assistant (`/api/ai`)
 - `POST /ai/projects/:projectId/plan` – Generate validated AI edit plan from prompt
-- `POST /ai/projects/:projectId/apply` – Sequentially execute plan commands
+- `POST /ai/projects/:projectId/plans/:planId/apply` – Apply the stored, approved plan (409 if the timeline changed); `/reject`, `GET /ai/projects/:projectId/plans`
 
 ### Video Rendering (`/api/render`)
-- `POST /render/projects/:projectId` – Queue background render job
+- `GET /render/estimate?projectId=` – Credit cost
+- `POST /render/projects/:projectId` – Queue a render of the *saved* timeline (`{options, idempotencyKey?}`)
 - `GET /render/jobs/:jobId` – Get frame progress & output URL
 - `POST /render/jobs/:jobId/cancel` – Cancel active job
 
 ---
 
 ## 6. Running Tests & Typechecks
+
+Run all tests (the API credit/access test needs a throwaway database: `TEST_DATABASE_URL=postgresql://... pnpm --filter @ai-video-studio/api test`):
+```bash
+pnpm test
+```
 
 Run timeline engine unit tests:
 ```bash

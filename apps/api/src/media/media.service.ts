@@ -1,255 +1,172 @@
-import { Injectable, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { DatabaseService } from '../database/database.service';
-import { StorageService } from '../storage/storage.service';
-import { mediaAssets } from '../database/schema';
-import { MediaType, MediaStatus, MediaMetadata, MediaAssetDto } from '@ai-video-studio/shared-types';
-import { eq, and, desc } from 'drizzle-orm';
-import { v4 as uuidv4 } from 'uuid';
-import * as path from 'path';
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import * as fs from 'fs';
-import ffmpeg from 'fluent-ffmpeg';
+import * as path from 'path';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  MediaQueuePayload,
+  MediaStatus,
+  MediaType,
+  QUEUE_MEDIA,
+  sanitizeFilename,
+  validateUpload,
+} from '@ai-video-studio/shared-types';
+import { DatabaseService } from '../database/database.service';
+import { folders, mediaAssets, projects } from '../database/schema';
+import { StorageService } from '../storage/storage.service';
+import { BillingService } from '../billing/billing.service';
+import { AuthUser } from '../auth/auth.types';
+
+/** multer decodes multipart filenames as latin1; recover the real UTF-8 name. */
+export function decodeOriginalName(name: string): string {
+  return Buffer.from(name, 'latin1').toString('utf8');
+}
+
+type MediaRow = typeof mediaAssets.$inferSelect;
 
 @Injectable()
 export class MediaService {
   private readonly logger = new Logger(MediaService.name);
-  private readonly memoryAssets = new Map<string, any>();
 
   constructor(
     private readonly databaseService: DatabaseService,
-    private readonly storageService: StorageService,
-    private readonly configService: ConfigService
-  ) {
-    const ffmpegPath = this.configService.get<string>('FFMPEG_PATH') || 'ffmpeg';
-    const ffprobePath = this.configService.get<string>('FFPROBE_PATH') || 'ffprobe';
-    try {
-      ffmpeg.setFfmpegPath(ffmpegPath);
-      ffmpeg.setFfprobePath(ffprobePath);
-    } catch (err: any) {
-      this.logger.warn(`Could not set FFmpeg path: ${err.message}`);
-    }
+    private readonly storage: StorageService,
+    private readonly billing: BillingService,
+    @InjectQueue(QUEUE_MEDIA) private readonly mediaQueue: Queue<MediaQueuePayload>
+  ) {}
+
+  private get db() {
+    return this.databaseService.db;
   }
 
-  determineMediaType(mimeType: string): MediaType {
-    if (mimeType.startsWith('video/')) return MediaType.VIDEO;
-    if (mimeType.startsWith('audio/')) return MediaType.AUDIO;
-    if (mimeType.startsWith('image/')) return MediaType.IMAGE;
-    throw new BadRequestException(`Unsupported media type: ${mimeType}`);
-  }
-
-  async processUpload(
-    workspaceId: string,
-    file: Express.Multer.File,
-    folderId?: string
-  ): Promise<MediaAssetDto> {
-    const type = this.determineMediaType(file.mimetype);
+  async processUpload(user: AuthUser, workspaceId: string, file: Express.Multer.File, folderId?: string) {
+    const tempPath = file.path;
+    let finalPath: string | null = null;
+    let rowInserted = false;
     const mediaId = uuidv4();
-    const ext = path.extname(file.originalname);
-    const storageKey = `uploads/${workspaceId}/${mediaId}${ext}`;
+    try {
+      const originalName = sanitizeFilename(decodeOriginalName(file.originalname));
+      const validation = validateUpload(originalName, file.mimetype);
+      if (!validation.ok) throw new ForbiddenException(validation.reason);
 
-    // 1. Save file stream / buffer to storage
-    const storedFile = await this.storageService.upload(storageKey, file.buffer, {
-      mimeType: file.mimetype,
-    });
+      await this.assertQuota(workspaceId, file.size);
 
-    const assetRecord: any = {
-      id: mediaId,
-      workspaceId,
-      folderId: folderId || null,
-      name: path.parse(file.originalname).name,
-      originalFilename: file.originalname,
-      type,
-      mimeType: file.mimetype,
-      sizeBytes: file.size,
-      storageKey,
-      url: storedFile.url,
-      thumbnailUrl: null,
-      status: MediaStatus.PROCESSING,
-      metadata: {},
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db.insert(mediaAssets).values(assetRecord);
-    } else {
-      this.memoryAssets.set(mediaId, assetRecord);
-    }
-
-    // 2. Extract metadata & generate thumbnails asynchronously
-    this.extractMetadataAndThumbnails(mediaId, storedFile.path, type).catch((err) => {
-      this.logger.error(`Failed to process media ${mediaId}: ${err.message}`);
-    });
-
-    return assetRecord;
-  }
-
-  private async extractMetadataAndThumbnails(
-    mediaId: string,
-    filePath: string,
-    type: MediaType
-  ) {
-    let metadata: MediaMetadata = {};
-    let thumbnailUrl: string | null = null;
-
-    if (type === MediaType.VIDEO || type === MediaType.AUDIO) {
-      try {
-        metadata = await new Promise<MediaMetadata>((resolve, reject) => {
-          ffmpeg.ffprobe(filePath, (err, data) => {
-            if (err) {
-              return resolve({
-                duration: 10, // fallback
-                width: 1920,
-                height: 1080,
-                fps: 30,
-              });
-            }
-
-            const videoStream = data.streams.find((s) => s.codec_type === 'video');
-            const audioStream = data.streams.find((s) => s.codec_type === 'audio');
-
-            const dur = data.format.duration ? parseFloat(String(data.format.duration)) : 10;
-            const w = videoStream?.width || 1920;
-            const h = videoStream?.height || 1080;
-            const fpsStr = videoStream?.r_frame_rate || '30/1';
-            const [num, den] = fpsStr.split('/').map(Number);
-            const fps = den ? Math.round(num / den) : 30;
-
-            resolve({
-              duration: dur,
-              width: w,
-              height: h,
-              fps,
-              codec: videoStream?.codec_name,
-              audioCodec: audioStream?.codec_name,
-              sampleRate: audioStream?.sample_rate ? parseInt(String(audioStream.sample_rate), 10) : 44100,
-              channels: audioStream?.channels || 2,
-              bitrate: data.format.bit_rate ? parseInt(String(data.format.bit_rate), 10) : undefined,
-            });
-          });
-        });
-      } catch (err: any) {
-        this.logger.warn(`Probe failed, using fallback metadata: ${err.message}`);
-        metadata = { duration: 15, width: 1920, height: 1080, fps: 30 };
+      if (folderId) {
+        const [folder] = await this.db
+          .select({ id: folders.id })
+          .from(folders)
+          .where(and(eq(folders.id, folderId), eq(folders.workspaceId, workspaceId)))
+          .limit(1);
+        if (!folder) throw new NotFoundException('Folder not found in this workspace');
       }
-    } else if (type === MediaType.IMAGE) {
-      metadata = { width: 1920, height: 1080, duration: 5 };
-    }
 
-    // Generate video thumbnail if video
-    if (type === MediaType.VIDEO) {
-      try {
-        const thumbKey = `thumbnails/${mediaId}.jpg`;
-        const thumbLocalPath = this.storageService.getLocalPath(thumbKey);
-        const thumbDir = path.dirname(thumbLocalPath);
-        if (!fs.existsSync(thumbDir)) fs.mkdirSync(thumbDir, { recursive: true });
+      const storageKey = `uploads/${workspaceId}/${mediaId}.${validation.ext}`;
+      finalPath = this.storage.getLocalPath(storageKey);
+      await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
+      await fs.promises.rename(tempPath, finalPath); // same volume => atomic
 
-        await new Promise<void>((resolve, reject) => {
-          ffmpeg(filePath)
-            .screenshots({
-              timestamps: ['1'],
-              filename: path.basename(thumbLocalPath),
-              folder: thumbDir,
-              size: '640x360',
-            })
-            .on('end', () => resolve())
-            .on('error', (err) => resolve()); // don't fail entire asset if thumbnail generation times out
-        });
-
-        if (fs.existsSync(thumbLocalPath)) {
-          thumbnailUrl = `/storage/${thumbKey}`;
-        }
-      } catch (err: any) {
-        this.logger.warn(`Could not generate thumbnail: ${err.message}`);
-      }
-    } else if (type === MediaType.IMAGE) {
-      thumbnailUrl = `/storage/${path.relative(this.storageService.getLocalPath(''), filePath).replace(/\\/g, '/')}`;
-    }
-
-    // Generate dummy waveform peaks (0.1 to 1.0) for visual timeline rendering
-    if (type === MediaType.VIDEO || type === MediaType.AUDIO) {
-      const peaks: number[] = [];
-      const numBars = 50;
-      for (let i = 0; i < numBars; i++) {
-        peaks.push(parseFloat((Math.sin(i * 0.4) * 0.4 + 0.5 + Math.random() * 0.2).toFixed(2)));
-      }
-      metadata.waveformPeaks = peaks;
-    }
-
-    // Update DB record
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db
-        .update(mediaAssets)
-        .set({
-          status: MediaStatus.READY,
-          metadata: metadata as any,
-          thumbnailUrl,
-          updatedAt: new Date(),
+      const [asset] = await this.db
+        .insert(mediaAssets)
+        .values({
+          id: mediaId,
+          workspaceId,
+          folderId: folderId ?? null,
+          name: path.parse(originalName).name.slice(0, 255) || 'untitled',
+          originalFilename: originalName,
+          type: validation.type,
+          mimeType: file.mimetype.toLowerCase(),
+          sizeBytes: file.size,
+          storageKey,
+          url: await this.storage.getUrl(storageKey),
+          status: MediaStatus.PROCESSING,
+          metadata: {},
         })
-        .where(eq(mediaAssets.id, mediaId));
-    } else {
-      const existing = this.memoryAssets.get(mediaId);
-      if (existing) {
-        existing.status = MediaStatus.READY;
-        existing.metadata = metadata;
-        existing.thumbnailUrl = thumbnailUrl;
-        this.memoryAssets.set(mediaId, existing);
+        .returning();
+      rowInserted = true;
+
+      try {
+        await this.mediaQueue.add(
+          'process',
+          { mediaId },
+          {
+            jobId: mediaId,
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 2000 },
+            removeOnComplete: { age: 3600, count: 1000 },
+            removeOnFail: { age: 7 * 24 * 3600 },
+          }
+        );
+      } catch (err) {
+        this.logger.error(`Could not enqueue media ${mediaId}: ${(err as Error).message}`);
+        throw new ServiceUnavailableException('Media processing queue is unavailable, please retry');
       }
-    }
-  }
 
-  async getWorkspaceMedia(workspaceId: string, type?: MediaType) {
-    if (this.databaseService.isHealthy) {
-      return this.databaseService.db
-        .select()
-        .from(mediaAssets)
-        .where(
-          type
-            ? and(eq(mediaAssets.workspaceId, workspaceId), eq(mediaAssets.type, type))
-            : eq(mediaAssets.workspaceId, workspaceId)
-        )
-        .orderBy(desc(mediaAssets.createdAt));
-    }
-
-    return Array.from(this.memoryAssets.values()).filter((m) => {
-      if (m.workspaceId !== workspaceId) return false;
-      if (type && m.type !== type) return false;
-      return true;
-    });
-  }
-
-  async getMediaById(id: string) {
-    if (this.databaseService.isHealthy) {
-      const [asset] = await this.databaseService.db
-        .select()
-        .from(mediaAssets)
-        .where(eq(mediaAssets.id, id))
-        .limit(1);
-
-      if (!asset) throw new NotFoundException('Media asset not found');
+      await this.billing.recordUsage(workspaceId, 'storage_bytes', file.size, 'bytes').catch((err: Error) => {
+        this.logger.warn(`Could not record storage usage: ${err.message}`);
+      });
       return asset;
+    } catch (err) {
+      // roll back everything this request created
+      if (rowInserted) await this.db.delete(mediaAssets).where(eq(mediaAssets.id, mediaId)).catch(() => undefined);
+      if (finalPath) await fs.promises.rm(finalPath, { force: true }).catch(() => undefined);
+      await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+      throw err;
     }
-
-    const asset = this.memoryAssets.get(id);
-    if (!asset) throw new NotFoundException('Media asset not found');
-    return asset;
   }
 
-  async deleteMedia(id: string) {
-    const asset = await this.getMediaById(id);
-    await this.storageService.delete(asset.storageKey);
-    if (asset.thumbnailUrl) {
-      const thumbKey = asset.thumbnailUrl.replace('/storage/', '');
-      await this.storageService.delete(thumbKey);
+  /** Throws 403 when adding `incomingBytes` would exceed the workspace plan's storage quota. */
+  private async assertQuota(workspaceId: string, incomingBytes: number) {
+    const { plan } = await this.billing.getSubscription(workspaceId);
+    const [row] = await this.db
+      .select({ used: sql<string>`coalesce(sum(${mediaAssets.sizeBytes}), 0)` })
+      .from(mediaAssets)
+      .where(eq(mediaAssets.workspaceId, workspaceId));
+    const used = Number(row?.used ?? 0);
+    const limit = plan.maxStorageMb * 1024 * 1024;
+    if (used + incomingBytes > limit) {
+      throw new ForbiddenException(
+        `Storage quota exceeded: your ${plan.name} plan allows ${plan.maxStorageMb} MB (${Math.round(used / 1024 / 1024)} MB used)`
+      );
+    }
+  }
+
+  listWorkspaceMedia(workspaceId: string, type?: MediaType) {
+    return this.db
+      .select()
+      .from(mediaAssets)
+      .where(type ? and(eq(mediaAssets.workspaceId, workspaceId), eq(mediaAssets.type, type)) : eq(mediaAssets.workspaceId, workspaceId))
+      .orderBy(desc(mediaAssets.createdAt));
+  }
+
+  async deleteMedia(asset: MediaRow) {
+    const referencing = await this.db
+      .select({ id: projects.id, name: projects.name })
+      .from(projects)
+      .where(and(eq(projects.workspaceId, asset.workspaceId), sql`${projects.timeline}::text like ${`%${asset.id}%`}`));
+    if (referencing.length > 0) {
+      throw new ConflictException(
+        `Media is used by ${referencing.length} project(s): ${referencing.map((p) => p.name).join(', ')}. Remove it from the timeline first.`
+      );
     }
 
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db.delete(mediaAssets).where(eq(mediaAssets.id, id));
-    } else {
-      this.memoryAssets.delete(id);
-    }
+    // drop a still-queued job so the worker does not pick up a deleted asset
+    const job = await this.mediaQueue.getJob(asset.id).catch(() => undefined);
+    if (job) await job.remove().catch(() => undefined);
 
-    return { success: true };
+    const deleted = await this.db.delete(mediaAssets).where(eq(mediaAssets.id, asset.id)).returning({ id: mediaAssets.id });
+    if (deleted.length === 0) throw new NotFoundException('Media asset not found');
+
+    for (const key of [asset.storageKey, `thumbnails/${asset.id}.jpg`]) {
+      await this.storage.delete(key);
+    }
   }
 }
-

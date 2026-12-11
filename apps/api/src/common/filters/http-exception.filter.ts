@@ -1,13 +1,7 @@
-import {
-  ExceptionFilter,
-  Catch,
-  ArgumentsHost,
-  HttpException,
-  HttpStatus,
-  Logger,
-} from '@nestjs/common';
-import { Response, Request } from 'express';
+import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger } from '@nestjs/common';
+import { Request, Response } from 'express';
 
+/** Consistent error envelope: { success:false, statusCode, timestamp, path, error } */
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
   private readonly logger = new Logger(AllExceptionsFilter.name);
@@ -17,24 +11,27 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
 
-    const status =
-      exception instanceof HttpException
-        ? exception.getStatus()
-        : HttpStatus.INTERNAL_SERVER_ERROR;
+    const isHttp = exception instanceof HttpException;
+    const status = isHttp ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
 
-    const errorResponse =
-      exception instanceof HttpException
-        ? exception.getResponse()
-        : { message: (exception as any)?.message || 'Internal server error' };
+    let message: string | string[] = 'Internal server error';
+    if (isHttp) {
+      const body = exception.getResponse();
+      message =
+        typeof body === 'object' && body !== null && 'message' in body
+          ? (body as { message: string | string[] }).message
+          : (body as string);
+    }
 
-    const message =
-      typeof errorResponse === 'object' && errorResponse !== null && 'message' in errorResponse
-        ? (errorResponse as any).message
-        : errorResponse;
-
-    this.logger.error(
-      `HTTP ${status} on ${request.method} ${request.url} - Error: ${JSON.stringify(message)}`
-    );
+    if (status >= 500) {
+      // never leak internals to the client; keep the details in the log
+      this.logger.error(
+        `${request.method} ${request.url} → ${status}`,
+        exception instanceof Error ? exception.stack : String(exception)
+      );
+    } else {
+      this.logger.warn(`${request.method} ${request.url} → ${status}: ${JSON.stringify(message)}`);
+    }
 
     response.status(status).json({
       success: false,
@@ -45,4 +42,3 @@ export class AllExceptionsFilter implements ExceptionFilter {
     });
   }
 }
-

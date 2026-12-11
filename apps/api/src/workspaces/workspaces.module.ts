@@ -8,4 +8,3 @@ import { WorkspacesController } from './workspaces.controller';
   exports: [WorkspacesService],
 })
 export class WorkspacesModule {}
-

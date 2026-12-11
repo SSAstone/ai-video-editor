@@ -1,21 +1,16 @@
 'use client';
 
 import React, { useRef } from 'react';
-import { formatTimecode } from '@ai-video-studio/timeline-engine';
 
 interface TimelinePlayheadProps {
   currentTime: number;
   zoom: number;
-  duration: number;
-  fps: number;
   onSeek: (time: number) => void;
 }
 
 export function TimelinePlayhead({
   currentTime,
   zoom,
-  duration,
-  fps,
   onSeek,
 }: TimelinePlayheadProps) {
   const left = currentTime * zoom;
@@ -32,7 +27,7 @@ export function TimelinePlayhead({
     const updatePosition = (clientX: number) => {
       const rect = playheadLane.getBoundingClientRect();
       const clickX = clientX - rect.left;
-      const newTime = Math.max(0, Math.min(clickX / zoom, duration));
+      const newTime = Math.max(0, clickX / zoom);
       onSeek(newTime);
     };
 

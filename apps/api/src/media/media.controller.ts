@@ -1,81 +1,63 @@
 import {
+  BadRequestException,
   Controller,
-  Get,
-  Post,
   Delete,
+  Get,
   Param,
+  ParseUUIDPipe,
+  Post,
   Query,
-  UseInterceptors,
   UploadedFile,
   UseGuards,
-  BadRequestException,
+  UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiResponse, WorkspaceRole } from '@ai-video-studio/shared-types';
 import { MediaService } from './media.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { MediaType, ApiResponse } from '@ai-video-studio/shared-types';
+import { CurrentUser } from '../auth/decorators/auth.decorators';
+import { AuthUser } from '../auth/auth.types';
+import { AccessService } from '../common/access/access.service';
+import { ListMediaQueryDto, UploadQueryDto } from './dto/media.dto';
+import { UploadAccessGuard } from './upload-access.guard';
 
 @Controller('media')
 @UseGuards(JwtAuthGuard)
 export class MediaController {
-  constructor(private readonly mediaService: MediaService) {}
+  constructor(
+    private readonly mediaService: MediaService,
+    private readonly access: AccessService
+  ) {}
 
   @Post('upload')
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: {
-        fileSize: 500 * 1024 * 1024, // 500MB max limit
-      },
-    })
-  )
-  async uploadFile(
-    @UploadedFile() file: Express.Multer.File,
-    @Query('workspaceId') workspaceId: string,
-    @Query('folderId') folderId?: string
+  @UseGuards(UploadAccessGuard)
+  @UseInterceptors(FileInterceptor('file'))
+  async upload(
+    @CurrentUser() user: AuthUser,
+    @Query() query: UploadQueryDto,
+    @UploadedFile() file?: Express.Multer.File
   ): Promise<ApiResponse> {
-    if (!file) {
-      throw new BadRequestException('No file uploaded');
-    }
-    if (!workspaceId) {
-      throw new BadRequestException('workspaceId is required');
-    }
-
-    const asset = await this.mediaService.processUpload(workspaceId, file, folderId);
-    return {
-      success: true,
-      data: asset,
-      message: 'Media uploaded successfully and processing queued',
-    };
+    if (!file) throw new BadRequestException('No file uploaded (multipart field "file" is required)');
+    const asset = await this.mediaService.processUpload(user, query.workspaceId, file, query.folderId);
+    return { success: true, data: asset, message: 'Media uploaded; processing queued' };
   }
 
   @Get()
-  async getMedia(
-    @Query('workspaceId') workspaceId: string,
-    @Query('type') type?: MediaType
-  ): Promise<ApiResponse> {
-    const list = await this.mediaService.getWorkspaceMedia(workspaceId, type);
-    return {
-      success: true,
-      data: list,
-    };
+  async list(@CurrentUser() user: AuthUser, @Query() query: ListMediaQueryDto): Promise<ApiResponse> {
+    await this.access.assertWorkspaceAccess(user, query.workspaceId, WorkspaceRole.VIEWER);
+    return { success: true, data: await this.mediaService.listWorkspaceMedia(query.workspaceId, query.type) };
   }
 
   @Get(':id')
-  async getMediaById(@Param('id') id: string): Promise<ApiResponse> {
-    const asset = await this.mediaService.getMediaById(id);
-    return {
-      success: true,
-      data: asset,
-    };
+  async getOne(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse> {
+    const asset = await this.access.assertMediaAccess(user, id, WorkspaceRole.VIEWER);
+    return { success: true, data: asset };
   }
 
   @Delete(':id')
-  async deleteMedia(@Param('id') id: string): Promise<ApiResponse> {
-    await this.mediaService.deleteMedia(id);
-    return {
-      success: true,
-      message: 'Media deleted',
-    };
+  async remove(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string): Promise<ApiResponse> {
+    const asset = await this.access.assertMediaAccess(user, id, WorkspaceRole.EDITOR);
+    await this.mediaService.deleteMedia(asset);
+    return { success: true, message: 'Media deleted' };
   }
 }
-

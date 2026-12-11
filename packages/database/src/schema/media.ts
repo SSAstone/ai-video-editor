@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, bigint, jsonb, timestamp } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, varchar, text, bigint, jsonb, timestamp, index } from 'drizzle-orm/pg-core';
 import { workspaces } from './workspaces';
 import { folders } from './projects';
 
@@ -18,7 +18,8 @@ export const mediaAssets = pgTable('media_assets', {
   thumbnailUrl: text('thumbnail_url'),
   status: varchar('status', { length: 50 }).notNull().default('PROCESSING'), // PENDING, PROCESSING, READY, FAILED
   metadata: jsonb('metadata').notNull().default({}), // duration, width, height, fps, waveformPeaks, codec
+  errorMessage: text('error_message'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('media_assets_workspace_idx').on(t.workspaceId, t.type)]);
 

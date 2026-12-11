@@ -6,7 +6,6 @@ import {
   Type,
   Music,
   ArrowRightLeft,
-  Sparkles,
   Wand2,
   Sliders,
 } from 'lucide-react';

@@ -1,83 +1,54 @@
-import { Worker, Job } from 'bullmq';
-import Redis from 'ioredis';
-import * as dotenv from 'dotenv';
 import * as path from 'path';
-import * as fs from 'fs';
-import ffmpeg from 'fluent-ffmpeg';
+import * as dotenv from 'dotenv';
+import { Worker } from 'bullmq';
+import Redis from 'ioredis';
+import { createDatabase } from '@ai-video-studio/database';
+import { MediaQueuePayload, QUEUE_MEDIA, REDIS_EVENTS_CHANNEL, WorkerEvent } from '@ai-video-studio/shared-types';
+import { loadConfig } from './config';
+import { createProcessor } from './processor';
 
-dotenv.config({ path: path.resolve(process.cwd(), '../../.env') });
+// Monorepo root .env (does not override variables already set in the environment).
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+dotenv.config();
 
-const redisHost = process.env.REDIS_HOST || 'localhost';
-const redisPort = parseInt(process.env.REDIS_PORT || '6379', 10);
-const storagePath = path.resolve(process.cwd(), process.env.LOCAL_STORAGE_PATH || './storage');
+async function main() {
+  const config = loadConfig();
+  const log = (m: string) => console.log(`${new Date().toISOString()} ${m}`);
+  const { db, pool } = createDatabase(config.databaseUrl, 5);
+  await pool.query('select 1'); // fail fast when the database is unreachable
 
-const connection = new Redis({
-  host: redisHost,
-  port: redisPort,
-  maxRetriesPerRequest: null,
-  lazyConnect: true,
-});
+  const publisher = new Redis({ ...config.redis, maxRetriesPerRequest: null });
+  const publish = async (event: WorkerEvent) => {
+    await publisher.publish(REDIS_EVENTS_CHANNEL, JSON.stringify(event));
+  };
 
-console.log('Starting AI Video Studio Media Ingestion Worker...');
-
-interface MediaJobPayload {
-  mediaId: string;
-  storageKey: string;
-  mimeType: string;
-}
-
-export async function processMediaJob(job: Job<MediaJobPayload>) {
-  const { mediaId, storageKey, mimeType } = job.data;
-  console.log(`[Media ${mediaId}] Processing metadata & assets for ${storageKey}`);
-
-  const filePath = path.join(storagePath, storageKey);
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`Media file not found at ${filePath}`);
-  }
-
-  // Probe media metadata
-  return new Promise((resolve, reject) => {
-    ffmpeg.ffprobe(filePath, (err, data) => {
-      if (err) {
-        return resolve({
-          duration: 10,
-          width: 1920,
-          height: 1080,
-          fps: 30,
-        });
-      }
-
-      const videoStream = data.streams.find((s) => s.codec_type === 'video');
-      const audioStream = data.streams.find((s) => s.codec_type === 'audio');
-
-      const duration = data.format.duration ? parseFloat(String(data.format.duration)) : 10;
-      const width = videoStream?.width || 1920;
-      const height = videoStream?.height || 1080;
-
-      resolve({
-        duration,
-        width,
-        height,
-        fps: 30,
-        codec: videoStream?.codec_name,
-        audioCodec: audioStream?.codec_name,
-      });
-    });
+  const processor = createProcessor({ db, config, publish, log });
+  const worker = new Worker<MediaQueuePayload>(QUEUE_MEDIA, processor, {
+    connection: { ...config.redis, maxRetriesPerRequest: null },
+    concurrency: config.concurrency,
   });
+  worker.on('failed', (job, err) => log(`[media ${job?.data.mediaId}] job failed: ${err.message}`));
+  worker.on('error', (err) => log(`worker error: ${err.message}`));
+  log(`media-worker started (concurrency ${config.concurrency}, ffmpeg=${config.ffmpegPath}, storage=${config.storageRoot})`);
+
+  let closing = false;
+  const shutdown = async (signal: string) => {
+    if (closing) return;
+    closing = true;
+    log(`${signal} received, shutting down...`);
+    try {
+      await worker.close(); // waits for in-flight jobs
+      await publisher.quit();
+      await pool.end();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
-const worker = new Worker<MediaJobPayload>(
-  'media',
-  async (job) => {
-    return processMediaJob(job);
-  },
-  {
-    connection,
-    concurrency: 4,
-  }
-);
-
-worker.on('completed', (job) => {
-  console.log(`Media worker processed job: ${job.id}`);
+main().catch((err) => {
+  console.error('media-worker failed to start:', err);
+  process.exit(1);
 });
-

@@ -1,562 +1,280 @@
-import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DatabaseService } from '../database/database.service';
-import { StorageService } from '../storage/storage.service';
-import { EditorGateway } from '../editor/editor.gateway';
-import { renderJobs, projects } from '../database/schema';
-import { RenderJobStatus, RenderOptions, RenderJobDto } from '@ai-video-studio/shared-types';
-import { eq, desc } from 'drizzle-orm';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import Redis from 'ioredis';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { v4 as uuidv4 } from 'uuid';
-import { Timeline } from '@ai-video-studio/video-schema';
-import * as path from 'path';
-import * as fs from 'fs';
-import ffmpeg, { FfmpegCommand } from 'fluent-ffmpeg';
+import { QUEUE_RENDER, RenderJobStatus, RenderQueuePayload, renderCancelKey } from '@ai-video-studio/shared-types';
+import { Timeline, TimelineSchema } from '@ai-video-studio/video-schema';
+import { DatabaseService } from '../database/database.service';
+import { mediaAssets, projects, renderJobs } from '../database/schema';
+import { BillingService } from '../billing/billing.service';
+import { CreditsService } from '../billing/credits.service';
+import { StorageService } from '../storage/storage.service';
+import { RenderOptionsDto } from './dto/render.dto';
+
+type ProjectRow = typeof projects.$inferSelect;
+type RenderJobRow = typeof renderJobs.$inferSelect;
+
+const CANCEL_KEY_TTL_SECONDS = 60 * 60;
+const MAX_ATTEMPTS = 2;
+
+/** Output length = end of the last clip on a visible track (must match the render worker). */
+export function getTimelineDuration(timeline: Timeline): number {
+  let end = 0;
+  for (const track of timeline.tracks) {
+    if (track.isVisible === false) continue;
+    for (const clip of track.clips) end = Math.max(end, clip.start + clip.duration);
+  }
+  return end;
+}
+
+/** Public shape of a job: never exposes the (large) timeline snapshot stored in `options`. */
+export function toJobDto(job: RenderJobRow) {
+  const { timelineSnapshot: _snapshot, ...options } = (job.options ?? {}) as Record<string, unknown>;
+  return {
+    id: job.id,
+    projectId: job.projectId,
+    workspaceId: job.workspaceId,
+    userId: job.userId,
+    status: job.status as RenderJobStatus,
+    progress: job.progress,
+    currentFrame: job.currentFrame,
+    totalFrames: job.totalFrames,
+    options,
+    outputStorageKey: job.outputStorageKey,
+    outputUrl: job.outputUrl,
+    outputSizeBytes: job.outputSizeBytes,
+    errorMessage: job.errorMessage,
+    creditsCharged: job.creditsCharged,
+    attempts: job.attempts,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+  };
+}
 
 @Injectable()
-export class RenderingService {
+export class RenderingService implements OnModuleDestroy {
   private readonly logger = new Logger(RenderingService.name);
-  private readonly memoryJobs = new Map<string, any>();
-  private readonly activeProcesses = new Map<string, FfmpegCommand>();
+  private redisClient?: Redis;
 
   constructor(
     private readonly databaseService: DatabaseService,
-    private readonly storageService: StorageService,
-    private readonly editorGateway: EditorGateway,
-    private readonly configService: ConfigService
-  ) {
-    try {
-      const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
-      const ffprobeInstaller = require('@ffprobe-installer/ffprobe');
-      if (ffmpegInstaller?.path) ffmpeg.setFfmpegPath(ffmpegInstaller.path);
-      if (ffprobeInstaller?.path) ffmpeg.setFfprobePath(ffprobeInstaller.path);
-      this.logger.log(`Initialized FFmpeg: ${ffmpegInstaller?.path}`);
-    } catch (err: any) {
-      this.logger.warn(`Could not set FFmpeg path: ${err.message}`);
-    }
+    private readonly config: ConfigService,
+    private readonly billing: BillingService,
+    private readonly credits: CreditsService,
+    private readonly storage: StorageService,
+    @InjectQueue(QUEUE_RENDER) private readonly queue: Queue<RenderQueuePayload>
+  ) {}
+
+  /** Plain Redis connection used for the cancel flag the worker polls. */
+  private get redis(): Redis {
+    this.redisClient ??= new Redis({
+      host: this.config.getOrThrow<string>('REDIS_HOST'),
+      port: this.config.getOrThrow<number>('REDIS_PORT'),
+      password: this.config.get<string>('REDIS_PASSWORD') || undefined,
+    });
+    return this.redisClient;
   }
 
-  async queueRender(
-    projectId: string,
-    workspaceId: string,
-    userId: string,
-    options: RenderOptions,
-    clientTimeline?: Timeline
-  ): Promise<RenderJobDto> {
+  async onModuleDestroy() {
+    await this.redisClient?.quit();
+  }
+
+  private get db() {
+    return this.databaseService.db;
+  }
+
+  /**
+   * Validates the project's *saved* timeline, charges credits, persists the job and hands it to the
+   * render worker. Rendering itself never happens in this process.
+   */
+  /** Credit cost of rendering the project's saved timeline (same formula queueRender charges). */
+  estimateCredits(project: ProjectRow) {
+    const parsed = TimelineSchema.safeParse(project.timeline);
+    const duration = parsed.success ? getTimelineDuration(parsed.data) : 0;
+    const perMinute = this.config.get<number>('RENDER_CREDITS_PER_MINUTE') ?? 5;
+    return { durationSeconds: duration, credits: duration > 0 ? Math.max(1, Math.ceil((duration / 60) * perMinute)) : 0 };
+  }
+
+  async queueRender(project: ProjectRow, userId: string, options: RenderOptionsDto, idempotencyKey?: string) {
+    if (idempotencyKey) {
+      const existing = await this.findByIdempotencyKey(project.id, idempotencyKey);
+      if (existing) return toJobDto(existing);
+    }
+
+    const parsed = TimelineSchema.safeParse(project.timeline);
+    if (!parsed.success) {
+      throw new BadRequestException(
+        `The saved timeline is invalid: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`
+      );
+    }
+    const timeline = parsed.data;
+    const duration = getTimelineDuration(timeline);
+    if (!(duration > 0)) throw new BadRequestException('The saved timeline has no clips - add media and save before exporting');
+
+    await this.assertMediaRenderable(project.workspaceId, timeline);
+    await this.billing.assertResolutionAllowed(project.workspaceId, Math.max(options.width, options.height));
+
+    const perMinute = this.config.get<number>('RENDER_CREDITS_PER_MINUTE') ?? 5;
+    const credits = Math.max(1, Math.ceil((duration / 60) * perMinute));
+
     const jobId = uuidv4();
-
-    // Verify and retrieve project timeline
-    let projectTimeline: Timeline;
-    if (clientTimeline && clientTimeline.tracks) {
-      projectTimeline = clientTimeline;
-    } else if (this.databaseService.isHealthy) {
-      const [proj] = await this.databaseService.db
-        .select()
-        .from(projects)
-        .where(eq(projects.id, projectId))
-        .limit(1);
-
-      if (!proj) throw new NotFoundException('Project not found');
-      projectTimeline = (proj.timeline as Timeline) || {
-        id: projectId,
-        name: 'Project',
-        width: options.width,
-        height: options.height,
-        fps: options.fps,
-        duration: 30,
-        backgroundColor: '#000000',
-        tracks: [],
-        version: 1,
-      };
-    } else {
-      projectTimeline = {
-        id: projectId,
-        name: 'Project',
-        width: options.width,
-        height: options.height,
-        fps: options.fps,
-        duration: 30,
-        backgroundColor: '#000000',
-        tracks: [],
-        version: 1,
-      };
+    const [inserted] = await this.db
+      .insert(renderJobs)
+      .values({
+        id: jobId,
+        projectId: project.id,
+        workspaceId: project.workspaceId,
+        userId,
+        status: RenderJobStatus.QUEUED,
+        options: { ...options, timelineSnapshot: timeline, timelineVersion: timeline.version },
+        idempotencyKey: idempotencyKey ?? null,
+        creditsCharged: credits,
+      })
+      .onConflictDoNothing()
+      .returning();
+    if (!inserted) {
+      // lost a race against a concurrent request with the same idempotency key
+      const existing = idempotencyKey ? await this.findByIdempotencyKey(project.id, idempotencyKey) : undefined;
+      if (existing) return toJobDto(existing);
+      throw new ConflictException('Could not create the render job, please retry');
     }
 
-    const maxClipEnd = (projectTimeline.tracks || [])
-      .flatMap((t) => t.clips || [])
-      .reduce((max, c) => Math.max(max, (c.start || 0) + (c.duration || 0)), 0);
-
-    const duration = maxClipEnd > 0 ? maxClipEnd : projectTimeline.duration || 30;
-    const fps = options.fps || projectTimeline.fps || 30;
-    const width = options.width || projectTimeline.width || 1920;
-    const height = options.height || projectTimeline.height || 1080;
-    const totalFrames = Math.max(1, Math.round(duration * fps));
-
-    const jobData: any = {
-      id: jobId,
-      projectId,
-      workspaceId,
-      userId,
-      status: RenderJobStatus.QUEUED,
-      progress: 0,
-      currentFrame: 0,
-      totalFrames,
-      options: options as any,
-      outputStorageKey: null,
-      outputUrl: null,
-      outputSizeBytes: null,
-      errorMessage: null,
-      startedAt: null,
-      completedAt: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db.insert(renderJobs).values(jobData);
-    } else {
-      this.memoryJobs.set(jobId, jobData);
-    }
-
-    this.logger.log(`Queued render job ${jobId} for project ${projectId} (duration: ${duration}s, resolution: ${width}x${height})`);
-
-    // Execute render asynchronously in background
-    this.executeRender(
-      jobId,
-      projectId,
-      projectTimeline,
-      options,
-      duration,
-      width,
-      height,
-      fps,
-      totalFrames
-    ).catch((err) => {
-      this.logger.error(`Render execution error for job ${jobId}: ${err.message}`);
-    });
-
-    return jobData;
-  }
-
-  private async executeRender(
-    jobId: string,
-    projectId: string,
-    timeline: Timeline,
-    options: RenderOptions,
-    duration: number,
-    width: number,
-    height: number,
-    fps: number,
-    totalFrames: number
-  ): Promise<void> {
     try {
-      await this.updateJobProgress(jobId, 5, 0);
-      this.editorGateway.broadcastRenderProgress({
-        projectId,
-        jobId,
-        progress: 5,
-        currentFrame: 0,
-        totalFrames,
-        fps,
-        etaSeconds: Math.round(duration),
-      });
+      await this.credits.charge(project.workspaceId, credits, 'render_deduction', `Render "${project.name}"`, jobId);
+    } catch (err) {
+      await this.db.delete(renderJobs).where(eq(renderJobs.id, jobId));
+      throw err; // 402 InsufficientCreditsException
+    }
 
-      const outputKey = `renders/${jobId}.mp4`;
-      const outputPath = this.storageService.getLocalPath(outputKey);
-      const rendersDir = path.dirname(outputPath);
-      if (!fs.existsSync(rendersDir)) {
-        fs.mkdirSync(rendersDir, { recursive: true });
-      }
-
-      const visibleTracks = (timeline.tracks || []).filter((t) => t.isVisible !== false);
-
-      // Collect valid visual clips
-      const validVisualClips: { clip: any; track: any; localPath: string; isVideo: boolean; hasAudio: boolean }[] = [];
-      for (const track of visibleTracks) {
-        for (const clip of track.clips || []) {
-          if (clip.type === 'video' || clip.type === 'image') {
-            const localPath = this.resolveClipFilePath(clip.mediaUrl);
-            if (localPath) {
-              let hasAudio = false;
-              if (clip.type === 'video' && track.isMuted !== true && clip.audio?.muted !== true) {
-                hasAudio = await this.checkHasAudioStream(localPath);
-              }
-              validVisualClips.push({ clip, track, localPath, isVideo: clip.type === 'video', hasAudio });
-            } else {
-              this.logger.warn(`Could not resolve local file for clip ${clip.id} (url: ${clip.mediaUrl})`);
-            }
-          }
-        }
-      }
-      validVisualClips.sort((a, b) => (a.clip.start || 0) - (b.clip.start || 0));
-
-      // Collect valid audio clips
-      const validAudioClips: { clip: any; track: any; localPath: string }[] = [];
-      for (const track of visibleTracks) {
-        if (track.isMuted) continue;
-        for (const clip of track.clips || []) {
-          if (clip.type === 'audio' && clip.audio?.muted !== true) {
-            const localPath = this.resolveClipFilePath(clip.mediaUrl);
-            if (localPath) {
-              validAudioClips.push({ clip, track, localPath });
-            }
-          }
-        }
-      }
-
-      // Collect text clips
-      const validTextClips: any[] = [];
-      for (const track of visibleTracks) {
-        for (const clip of track.clips || []) {
-          if (clip.type === 'text' && clip.text?.content) {
-            validTextClips.push(clip);
-          }
-        }
-      }
-
-      const command = ffmpeg();
-      this.activeProcesses.set(jobId, command);
-
-      // Input 0: base canvas
-      command.input(`color=c=black:s=${width}x${height}:r=${fps}`).inputFormat('lavfi').duration(duration);
-
-      // Input 1: base silent audio
-      command.input('anullsrc=r=44100:cl=stereo').inputFormat('lavfi').duration(duration);
-
-      let nextInputIdx = 2;
-      const visualInputs: { inputIdx: number; clip: any; isVideo: boolean; hasAudio: boolean }[] = [];
-      const audioOnlyInputs: { inputIdx: number; clip: any }[] = [];
-
-      for (const vc of validVisualClips) {
-        command.input(vc.localPath);
-        if (vc.isVideo) {
-          command.inputOptions(['-ss ' + (vc.clip.sourceStart || 0), '-t ' + (vc.clip.duration || 5)]);
-        } else {
-          command.inputOptions(['-loop 1', '-t ' + (vc.clip.duration || 5)]);
-        }
-        visualInputs.push({ inputIdx: nextInputIdx, clip: vc.clip, isVideo: vc.isVideo, hasAudio: vc.hasAudio });
-        nextInputIdx++;
-      }
-
-      for (const ac of validAudioClips) {
-        command.input(ac.localPath);
-        command.inputOptions(['-ss ' + (ac.clip.sourceStart || 0), '-t ' + (ac.clip.duration || 5)]);
-        audioOnlyInputs.push({ inputIdx: nextInputIdx, clip: ac.clip });
-        nextInputIdx++;
-      }
-
-      // Complex filter graph
-      const filterGraph: string[] = [];
-
-      let currentVStage = '0:v';
-      for (let i = 0; i < visualInputs.length; i++) {
-        const vIn = visualInputs[i];
-        const vLabel = `v_${vIn.inputIdx}`;
-        const start = Math.max(0, vIn.clip.start || 0);
-        const end = start + (vIn.clip.duration || 5);
-
-        filterGraph.push(
-          `[${vIn.inputIdx}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS+${start}/TB[${vLabel}]`
-        );
-        const nextVStage = `v_stage_${i}`;
-        filterGraph.push(
-          `[${currentVStage}][${vLabel}]overlay=enable='between(t,${start},${end})'[${nextVStage}]`
-        );
-        currentVStage = nextVStage;
-      }
-
-      // Add text overlays if present
-      const defaultFont = [
-        '/System/Library/Fonts/Supplemental/Arial.ttf',
-        '/System/Library/Fonts/Helvetica.ttc',
-        '/System/Library/Fonts/Geneva.ttf',
-        '/Library/Fonts/Arial.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-      ].find((f) => fs.existsSync(f));
-
-      const textFilters: string[] = [];
-      for (const tc of validTextClips) {
-        if (tc.text?.content) {
-          const sanitized = tc.text.content.replace(/[':\\]/g, ' ').trim();
-          const fontSize = tc.text.fontSize || 48;
-          const fontColor = tc.text.color || 'white';
-          const start = Math.max(0, tc.start || 0);
-          const end = start + (tc.duration || 5);
-          const fontArg = defaultFont ? `fontfile='${defaultFont}':` : '';
-          textFilters.push(
-            `drawtext=${fontArg}text='${sanitized}':fontsize=${fontSize}:fontcolor=${fontColor}:x=(w-text_w)/2:y=(h-text_h)/2:enable='between(t,${start},${end})'`
-          );
-        }
-      }
-
-      if (textFilters.length > 0) {
-        filterGraph.push(`[${currentVStage}]${textFilters.join(',')}[final_v]`);
-      } else {
-        filterGraph.push(`[${currentVStage}]null[final_v]`);
-      }
-
-      // Audio streams mixing
-      const audioStreamLabels: string[] = [];
-
-      for (const vIn of visualInputs) {
-        if (vIn.isVideo && vIn.hasAudio) {
-          const aLabel = `a_${vIn.inputIdx}`;
-          const delayMs = Math.max(0, Math.round((vIn.clip.start || 0) * 1000));
-          const volume = typeof vIn.clip.audio?.volume === 'number' ? vIn.clip.audio.volume : 1;
-          filterGraph.push(`[${vIn.inputIdx}:a]adelay=${delayMs}|${delayMs},volume=${volume}[${aLabel}]`);
-          audioStreamLabels.push(aLabel);
-        }
-      }
-
-      for (const aIn of audioOnlyInputs) {
-        const aLabel = `a_${aIn.inputIdx}`;
-        const delayMs = Math.max(0, Math.round((aIn.clip.start || 0) * 1000));
-        const volume = typeof aIn.clip.audio?.volume === 'number' ? aIn.clip.audio.volume : 1;
-        filterGraph.push(`[${aIn.inputIdx}:a]adelay=${delayMs}|${delayMs},volume=${volume}[${aLabel}]`);
-        audioStreamLabels.push(aLabel);
-      }
-
-      if (audioStreamLabels.length > 0) {
-        const mixInputs = ['[1:a]', ...audioStreamLabels.map((l) => `[${l}]`)].join('');
-        filterGraph.push(`${mixInputs}amix=inputs=${1 + audioStreamLabels.length}:duration=first:dropout_transition=0[final_a]`);
-      } else {
-        filterGraph.push(`[1:a]anull[final_a]`);
-      }
-
-      command
-        .complexFilter(filterGraph)
-        .outputOptions([
-          '-map [final_v]',
-          '-map [final_a]',
-          '-c:v libx264',
-          '-c:a aac',
-          '-b:a 192k',
-          '-preset fast',
-          '-pix_fmt yuv420p',
-          '-movflags +faststart',
-        ])
-        .output(outputPath);
-
-      let lastProgressPercent = 5;
-      let lastProgressTime = 0;
-
-      command.on('progress', (progress) => {
-        let percent = 5;
-        if (progress.frames && totalFrames > 0) {
-          percent = Math.min(99, Math.max(5, Math.round((progress.frames / totalFrames) * 100)));
-        } else if (progress.timemark) {
-          const parts = progress.timemark.split(':');
-          if (parts.length === 3) {
-            const secs = parseFloat(parts[0]) * 3600 + parseFloat(parts[1]) * 60 + parseFloat(parts[2]);
-            percent = Math.min(99, Math.max(5, Math.round((secs / duration) * 100)));
-          }
-        }
-
-        const now = Date.now();
-        if (percent > lastProgressPercent && (now - lastProgressTime > 150 || percent >= 95)) {
-          lastProgressPercent = percent;
-          lastProgressTime = now;
-          this.updateJobProgress(jobId, percent, progress.frames);
-          const remainingFrames = Math.max(0, totalFrames - (progress.frames || 0));
-          const etaSeconds = fps > 0 ? Math.round(remainingFrames / fps) : 0;
-          this.editorGateway.broadcastRenderProgress({
-            projectId,
-            jobId,
-            progress: percent,
-            currentFrame: progress.frames || 0,
-            totalFrames,
-            fps,
-            etaSeconds,
-          });
-        }
-      });
-
-      command.on('end', async () => {
-        this.activeProcesses.delete(jobId);
-        const stat = fs.existsSync(outputPath) ? fs.statSync(outputPath) : { size: 1024 };
-        await this.completeJob(jobId, outputKey, stat.size);
-        const outputUrl = `/storage/${outputKey}`;
-        this.editorGateway.broadcastRenderCompleted({
-          projectId,
+    try {
+      await this.queue.add(
+        'render',
+        { jobId },
+        {
           jobId,
-          outputUrl,
-          outputSizeBytes: stat.size,
-        });
-        this.logger.log(`Render job ${jobId} completed successfully: ${outputPath} (${stat.size} bytes)`);
-      });
-
-      command.on('error', async (err: any) => {
-        this.activeProcesses.delete(jobId);
-        this.logger.error(`Render job ${jobId} failed: ${err.message}`);
-        await this.failJob(jobId, err.message);
-      });
-
-      command.run();
-    } catch (err: any) {
-      this.activeProcesses.delete(jobId);
-      this.logger.error(`Failed to execute render for job ${jobId}: ${err.message}`);
-      await this.failJob(jobId, err.message);
-    }
-  }
-
-  private resolveClipFilePath(mediaUrl?: string | null): string | null {
-    if (!mediaUrl) return null;
-
-    let key = mediaUrl;
-    if (key.includes('/storage/')) {
-      key = key.substring(key.indexOf('/storage/') + '/storage/'.length);
-    }
-    key = key.replace(/^\/+/, '');
-
-    // 1. Standard storage service local path
-    const standardPath = this.storageService.getLocalPath(key);
-    if (fs.existsSync(standardPath)) return standardPath;
-
-    // 2. Relative to process.cwd() / storage
-    const cwdPath = path.resolve(process.cwd(), 'storage', key);
-    if (fs.existsSync(cwdPath)) return cwdPath;
-
-    // 3. apps/api/storage
-    const apiPath = path.resolve(process.cwd(), 'apps/api/storage', key);
-    if (fs.existsSync(apiPath)) return apiPath;
-
-    // 4. Absolute path
-    if (path.isAbsolute(mediaUrl) && fs.existsSync(mediaUrl)) return mediaUrl;
-
-    return null;
-  }
-
-  private async checkHasAudioStream(filePath: string): Promise<boolean> {
-    return new Promise((resolve) => {
-      ffmpeg.ffprobe(filePath, (err, metadata) => {
-        if (err || !metadata || !metadata.streams) return resolve(false);
-        const hasAudio = metadata.streams.some((s) => s.codec_type === 'audio');
-        resolve(hasAudio);
-      });
-    });
-  }
-
-  async getJob(jobId: string): Promise<RenderJobDto> {
-    if (this.databaseService.isHealthy) {
-      const [job] = await this.databaseService.db
-        .select()
-        .from(renderJobs)
-        .where(eq(renderJobs.id, jobId))
-        .limit(1);
-
-      if (!job) throw new NotFoundException('Render job not found');
-      return job as any;
-    }
-
-    const job = this.memoryJobs.get(jobId);
-    if (!job) throw new NotFoundException('Render job not found');
-    return job;
-  }
-
-  async updateJobProgress(jobId: string, progress: number, currentFrame?: number) {
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db
+          attempts: MAX_ATTEMPTS,
+          backoff: { type: 'exponential', delay: 5000 },
+          removeOnComplete: { age: 60 * 60, count: 200 },
+          removeOnFail: { age: 24 * 60 * 60, count: 500 },
+        }
+      );
+    } catch (err) {
+      const message = `Could not enqueue render job: ${(err as Error).message}`;
+      this.logger.error(message);
+      await this.db
         .update(renderJobs)
-        .set({
-          progress,
-          currentFrame,
-          status: progress >= 100 ? RenderJobStatus.COMPLETED : RenderJobStatus.PROCESSING,
-          updatedAt: new Date(),
-        })
+        .set({ status: RenderJobStatus.FAILED, errorMessage: message, completedAt: new Date(), updatedAt: new Date() })
         .where(eq(renderJobs.id, jobId));
-    } else {
-      const job = this.memoryJobs.get(jobId);
-      if (job) {
-        job.progress = progress;
-        job.currentFrame = currentFrame;
-        job.status = progress >= 100 ? RenderJobStatus.COMPLETED : RenderJobStatus.PROCESSING;
-        this.memoryJobs.set(jobId, job);
-      }
+      await this.credits.refund(project.workspaceId, credits, 'render_refund', 'Refund: render could not be queued', jobId);
+      throw new ConflictException('The render queue is unavailable, your credits were refunded. Please try again.');
     }
+
+    return toJobDto(inserted);
   }
 
-  async completeJob(jobId: string, storageKey: string, sizeBytes: number) {
-    const url = await this.storageService.getUrl(storageKey);
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db
-        .update(renderJobs)
-        .set({
-          status: RenderJobStatus.COMPLETED,
-          progress: 100,
-          outputStorageKey: storageKey,
-          outputUrl: url,
-          outputSizeBytes: sizeBytes,
-          completedAt: new Date(),
-          updatedAt: new Date(),
-        })
-        .where(eq(renderJobs.id, jobId));
-    } else {
-      const job = this.memoryJobs.get(jobId);
-      if (job) {
-        job.status = RenderJobStatus.COMPLETED;
-        job.progress = 100;
-        job.outputStorageKey = storageKey;
-        job.outputUrl = url;
-        job.outputSizeBytes = sizeBytes;
-        job.completedAt = new Date();
-        this.memoryJobs.set(jobId, job);
-      }
-    }
-  }
-
-  async failJob(jobId: string, errorMessage: string) {
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db
-        .update(renderJobs)
-        .set({
-          status: RenderJobStatus.FAILED,
-          errorMessage,
-          updatedAt: new Date(),
-        })
-        .where(eq(renderJobs.id, jobId));
-    } else {
-      const job = this.memoryJobs.get(jobId);
-      if (job) {
-        job.status = RenderJobStatus.FAILED;
-        job.errorMessage = errorMessage;
-        this.memoryJobs.set(jobId, job);
-      }
-    }
-  }
-
-  async cancelJob(jobId: string) {
-    const active = this.activeProcesses.get(jobId);
-    if (active) {
-      try {
-        active.kill('SIGKILL');
-      } catch (err: any) {
-        this.logger.warn(`Could not kill ffmpeg process for ${jobId}: ${err.message}`);
-      }
-      this.activeProcesses.delete(jobId);
-    }
-
-    if (this.databaseService.isHealthy) {
-      await this.databaseService.db
-        .update(renderJobs)
-        .set({ status: RenderJobStatus.CANCELLED, updatedAt: new Date() })
-        .where(eq(renderJobs.id, jobId));
-    } else {
-      const job = this.memoryJobs.get(jobId);
-      if (job) {
-        job.status = RenderJobStatus.CANCELLED;
-        this.memoryJobs.set(jobId, job);
-      }
-    }
-    return { success: true };
+  async getJob(job: RenderJobRow) {
+    return toJobDto(job);
   }
 
   async getProjectJobs(projectId: string) {
-    if (this.databaseService.isHealthy) {
-      return this.databaseService.db
-        .select()
-        .from(renderJobs)
-        .where(eq(renderJobs.projectId, projectId))
-        .orderBy(desc(renderJobs.createdAt));
+    const rows = await this.db
+      .select()
+      .from(renderJobs)
+      .where(eq(renderJobs.projectId, projectId))
+      .orderBy(desc(renderJobs.createdAt))
+      .limit(50);
+    return rows.map(toJobDto);
+  }
+
+  /**
+   * Cancels a job. Queued jobs that never started are removed from the queue and refunded; running
+   * jobs are signalled through Redis and the worker aborts ffmpeg within about a second.
+   */
+  async cancelJob(job: RenderJobRow) {
+    if (job.status === RenderJobStatus.CANCELLED) return { job: toJobDto(job), cancelled: true };
+    if (job.status === RenderJobStatus.COMPLETED || job.status === RenderJobStatus.FAILED) {
+      throw new ConflictException(`Render job already ${job.status.toLowerCase()}`);
     }
-    return Array.from(this.memoryJobs.values()).filter((j) => j.projectId === projectId);
+
+    await this.redis.set(renderCancelKey(job.id), '1', 'EX', CANCEL_KEY_TTL_SECONDS);
+
+    const queued = await this.queue.getJob(job.id);
+    if (queued) {
+      const state = await queued.getState();
+      if (state === 'waiting' || state === 'delayed' || state === 'prioritized') {
+        await queued.remove().catch((e: Error) => this.logger.warn(`Could not remove queued job ${job.id}: ${e.message}`));
+      }
+    }
+
+    // Never started => cancel right here and refund; otherwise the worker finishes the cancellation.
+    const [cancelled] = await this.db
+      .update(renderJobs)
+      .set({ status: RenderJobStatus.CANCELLED, errorMessage: 'Cancelled by user', completedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(renderJobs.id, job.id), inArray(renderJobs.status, [RenderJobStatus.QUEUED]), isNull(renderJobs.startedAt)))
+      .returning();
+    if (cancelled) {
+      await this.credits.refund(job.workspaceId, job.creditsCharged, 'render_refund', 'Refund: render cancelled before start', job.id);
+      return { job: toJobDto(cancelled), cancelled: true };
+    }
+
+    const [current] = await this.db.select().from(renderJobs).where(eq(renderJobs.id, job.id)).limit(1);
+    if (!current) throw new NotFoundException('Render job not found');
+    return { job: toJobDto(current), cancelled: current.status === RenderJobStatus.CANCELLED };
+  }
+
+  private async findByIdempotencyKey(projectId: string, key: string) {
+    const [row] = await this.db
+      .select()
+      .from(renderJobs)
+      .where(and(eq(renderJobs.projectId, projectId), eq(renderJobs.idempotencyKey, key)))
+      .limit(1);
+    return row;
+  }
+
+  /** Every referenced media asset must exist in the workspace, be READY and have its file on disk. */
+  private async assertMediaRenderable(workspaceId: string, timeline: Timeline) {
+    const expected = new Map<string, Set<string>>();
+    for (const track of timeline.tracks) {
+      if (track.isVisible === false) continue;
+      for (const clip of track.clips) {
+        if (clip.type === 'text') continue;
+        if (!clip.mediaId) throw new BadRequestException(`Clip "${clip.name}" has no media attached`);
+        if (!expected.has(clip.mediaId)) expected.set(clip.mediaId, new Set());
+        expected.get(clip.mediaId)!.add(clip.type);
+      }
+    }
+    if (expected.size === 0) return;
+
+    const rows = await this.db
+      .select()
+      .from(mediaAssets)
+      .where(and(inArray(mediaAssets.id, [...expected.keys()]), eq(mediaAssets.workspaceId, workspaceId)));
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const problems: string[] = [];
+    for (const [mediaId, clipTypes] of expected) {
+      const asset = byId.get(mediaId);
+      if (!asset) {
+        problems.push(`media ${mediaId} not found in this workspace`);
+        continue;
+      }
+      if (asset.status !== 'READY') problems.push(`"${asset.name}" is not ready (${asset.status})`);
+      const type = asset.type.toUpperCase();
+      for (const ct of clipTypes) {
+        const ok =
+          (ct === 'video' && type === 'VIDEO') ||
+          (ct === 'image' && type === 'IMAGE') ||
+          (ct === 'audio' && (type === 'AUDIO' || type === 'VIDEO'));
+        if (!ok) problems.push(`"${asset.name}" is ${type.toLowerCase()} but used as a ${ct} clip`);
+      }
+      if (asset.status === 'READY' && !(await this.storage.exists(asset.storageKey))) {
+        problems.push(`the file for "${asset.name}" is missing from storage`);
+      }
+    }
+    if (problems.length) throw new BadRequestException(`Cannot render: ${problems.slice(0, 5).join('; ')}`);
   }
 }

@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, integer, boolean, jsonb, timestamp } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, varchar, text, integer, boolean, jsonb, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
 import { workspaces } from './workspaces';
 
 export const plans = pgTable('plans', {
@@ -27,7 +27,7 @@ export const subscriptions = pgTable('subscriptions', {
   currentPeriodEnd: timestamp('current_period_end', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [uniqueIndex('subscriptions_workspace_uq').on(t.workspaceId)]);
 
 export const payments = pgTable('payments', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -37,10 +37,10 @@ export const payments = pgTable('payments', {
   amountCents: integer('amount_cents').notNull(),
   currency: varchar('currency', { length: 10 }).notNull().default('usd'),
   status: varchar('status', { length: 50 }).notNull().default('succeeded'),
-  provider: varchar('provider', { length: 50 }).notNull().default('local_mock'),
+  provider: varchar('provider', { length: 50 }).notNull().default('manual'),
   providerTransactionId: text('provider_transaction_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('payments_workspace_idx').on(t.workspaceId)]);
 
 export const creditTransactions = pgTable('credit_transactions', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -53,7 +53,11 @@ export const creditTransactions = pgTable('credit_transactions', {
   description: text('description').notNull(),
   referenceId: uuid('reference_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [
+  index('credit_tx_workspace_idx').on(t.workspaceId, t.createdAt),
+  // Idempotency: a given reference can be charged / refunded only once per type
+  uniqueIndex('credit_tx_reference_type_uq').on(t.referenceId, t.type),
+]);
 
 export const usageRecords = pgTable('usage_records', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -64,5 +68,5 @@ export const usageRecords = pgTable('usage_records', {
   quantity: integer('quantity').notNull(),
   unit: varchar('unit', { length: 50 }).notNull(),
   recordedAt: timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('usage_records_workspace_idx').on(t.workspaceId, t.metric)]);
 

@@ -6,24 +6,26 @@
     "build": "tsc",
     "dev": "ts-node src/index.ts",
     "start": "node dist/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "eslint ."
   },
   "dependencies": {
+    "@ai-video-studio/database": "workspace:*",
     "@ai-video-studio/shared-types": "workspace:*",
-    "@ai-video-studio/video-schema": "workspace:*",
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "@ffprobe-installer/ffprobe": "^2.1.2",
     "bullmq": "^5.41.6",
     "dotenv": "^16.4.7",
-    "fluent-ffmpeg": "^2.1.3",
+    "drizzle-orm": "^0.40.0",
     "ioredis": "^5.5.0",
-    "uuid": "^11.1.0"
+    "zod": "^3.24.2"
   },
   "devDependencies": {
     "@ai-video-studio/typescript-config": "workspace:*",
-    "@types/fluent-ffmpeg": "^2.1.27",
     "@types/node": "^22.13.4",
-    "@types/uuid": "^10.0.0",
     "ts-node": "^10.9.2",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "vitest": "^3.2.7"
   }
 }
-

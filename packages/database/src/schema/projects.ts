@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, integer, doublePrecision, boolean, jsonb, timestamp } from 'drizzle-orm/pg-core';
+import { pgTable, uuid, varchar, text, integer, doublePrecision, boolean, jsonb, timestamp, index, uniqueIndex } from 'drizzle-orm/pg-core';
 import { workspaces } from './workspaces';
 
 export const folders = pgTable('folders', {
@@ -10,7 +10,7 @@ export const folders = pgTable('folders', {
   parentId: uuid('parent_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('folders_workspace_idx').on(t.workspaceId)]);
 
 export const projects = pgTable('projects', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -30,7 +30,7 @@ export const projects = pgTable('projects', {
   isArchived: boolean('is_archived').notNull().default(false),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [index('projects_workspace_idx').on(t.workspaceId, t.isArchived)]);
 
 export const editorVersions = pgTable('editor_versions', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -42,5 +42,5 @@ export const editorVersions = pgTable('editor_versions', {
   timeline: jsonb('timeline').notNull(),
   changeSummary: text('change_summary'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => [uniqueIndex('editor_versions_project_version_uq').on(t.projectId, t.versionNumber)]);
 

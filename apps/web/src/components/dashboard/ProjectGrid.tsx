@@ -1,10 +1,10 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import Link from 'next/link';
-import { Play, MoreVertical, Copy, Trash2, Edit3, Film, Clock } from 'lucide-react';
+import { Play, Copy, Trash2, Edit3, Film, Clock } from 'lucide-react';
+import { AspectRatioPreset } from '@ai-video-studio/video-schema';
 import { Button } from '../ui/button';
-import { Badge } from '../ui/badge';
 import { formatTimecode } from '@ai-video-studio/timeline-engine';
 import { resolveMediaUrl } from '../../lib/media';
 
@@ -27,7 +27,24 @@ interface ProjectGridProps {
   onRename: (id: string, name: string) => void;
 }
 
+function ratioLabel(project: ProjectCardItem): string {
+  const preset = (AspectRatioPreset as Record<string, { label: string }>)[project.aspectRatio];
+  if (preset) return preset.label.split(' ')[0];
+  const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
+  const g = gcd(project.width, project.height) || 1;
+  return `${project.width / g}:${project.height / g}`;
+}
+
 export function ProjectGrid({ projects, onDuplicate, onDelete, onRename }: ProjectGridProps) {
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+
+  const commitRename = (project: ProjectCardItem) => {
+    const name = draft.trim();
+    setRenamingId(null);
+    if (name && name !== project.name) onRename(project.id, name);
+  };
+
   if (projects.length === 0) {
     return null;
   }
@@ -35,7 +52,6 @@ export function ProjectGrid({ projects, onDuplicate, onDelete, onRename }: Proje
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-5">
       {projects.map((project) => {
-        const isPortrait = project.height > project.width;
         const formattedDuration = formatTimecode(project.duration || 30, project.fps || 30, false);
 
         return (
@@ -49,6 +65,7 @@ export function ProjectGrid({ projects, onDuplicate, onDelete, onRename }: Proje
               className="relative aspect-video w-full bg-gradient-to-br from-gray-950 via-gray-900 to-gray-800 flex items-center justify-center overflow-hidden cursor-pointer"
             >
               {project.thumbnailUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element -- user media served by the API
                 <img
                   src={resolveMediaUrl(project.thumbnailUrl)}
                   alt={project.name}
@@ -78,25 +95,52 @@ export function ProjectGrid({ projects, onDuplicate, onDelete, onRename }: Proje
 
               {/* Aspect Ratio Tag */}
               <div className="absolute top-2 left-2 bg-gray-900/80 backdrop-blur-sm text-gray-300 text-[10px] font-semibold px-2 py-0.5 rounded border border-gray-700">
-                {isPortrait ? '9:16' : '16:9'}
+                {ratioLabel(project)}
               </div>
             </Link>
 
             {/* Details Area */}
             <div className="p-3.5 flex items-center justify-between">
               <div className="min-w-0 pr-2">
-                <Link
-                  href={`/editor/${project.id}`}
-                  className="block text-sm font-semibold text-gray-100 truncate hover:text-blue-400 transition-colors"
-                >
-                  {project.name}
-                </Link>
+                {renamingId === project.id ? (
+                  <input
+                    autoFocus
+                    value={draft}
+                    maxLength={255}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onBlur={() => commitRename(project)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitRename(project);
+                      if (e.key === 'Escape') setRenamingId(null);
+                    }}
+                    className="w-full text-sm font-semibold bg-gray-950 border border-blue-500 rounded px-1 text-white focus:outline-none"
+                  />
+                ) : (
+                  <Link
+                    href={`/editor/${project.id}`}
+                    className="block text-sm font-semibold text-gray-100 truncate hover:text-blue-400 transition-colors"
+                  >
+                    {project.name}
+                  </Link>
+                )}
                 <div className="text-[11px] text-gray-400 mt-0.5">
                   Edited {new Date(project.updatedAt).toLocaleDateString()}
                 </div>
               </div>
 
               <div className="flex items-center space-x-1">
+                <Button
+                  onClick={() => {
+                    setDraft(project.name);
+                    setRenamingId(project.id);
+                  }}
+                  variant="ghost"
+                  size="iconSm"
+                  title="Rename Project"
+                  className="text-gray-400 hover:text-blue-400 hover:bg-gray-800"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                </Button>
                 <Button
                   onClick={(e) => {
                     e.preventDefault();
@@ -112,7 +156,7 @@ export function ProjectGrid({ projects, onDuplicate, onDelete, onRename }: Proje
                 <Button
                   onClick={(e) => {
                     e.preventDefault();
-                    onDelete(project.id);
+                    if (window.confirm(`Delete "${project.name}"? This cannot be undone.`)) onDelete(project.id);
                   }}
                   variant="ghost"
                   size="iconSm"

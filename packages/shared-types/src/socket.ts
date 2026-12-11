@@ -2,6 +2,7 @@ export enum SocketEvents {
   // Room joining
   JOIN_PROJECT = 'project:join',
   LEAVE_PROJECT = 'project:leave',
+  JOIN_WORKSPACE = 'workspace:join',
 
   // Timeline events
   TIMELINE_UPDATE = 'timeline:update',
